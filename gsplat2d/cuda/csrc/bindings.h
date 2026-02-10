@@ -62,7 +62,8 @@ project_gaussians_forward_cholesky_tensor(
     const c10::optional<torch::Tensor> &opacities,
     const unsigned img_height,
     const unsigned img_width,
-    const unsigned block_width
+    const unsigned block_width,
+    bool for_downscale = false
 );
 
 std::tuple<torch::Tensor, torch::Tensor>
@@ -128,6 +129,24 @@ std::tuple<
     const torch::Tensor &colors,
     const c10::optional<torch::Tensor> &opacities,
     unsigned extras = 0
+);
+
+std::tuple<
+    torch::Tensor, // output img
+    torch::Tensor, // output T
+    torch::Tensor  // output final_idx
+> rasterize_forward_downscale_blend_tensor(
+    const std::tuple<int, int, int> tile_bounds,
+    const std::tuple<int, int, int> block,
+    const std::tuple<int, int, int> img_size,
+    const int num_images,
+    const int num_intersects,
+    const torch::Tensor &gaussian_ids_grouped,
+    const torch::Tensor &tile_offsets,
+    const torch::Tensor &xys,
+    const torch::Tensor &conics,
+    const torch::Tensor &colors,
+    const c10::optional<torch::Tensor> &opacities
 );
 
 std::

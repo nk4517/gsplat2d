@@ -16,6 +16,92 @@ RASTERIZE_EXTRAS_T = 1 << 0
 RASTERIZE_EXTRAS_UPSCALE_GRADS = 1 << 1
 RASTERIZE_EXTRAS_XY_ABS = 1 << 2
 
+
+def rasterize_gaussians_downscale_blend(
+    xys: Float[Tensor, "*batch 2"],
+    extents: Float[Tensor, "*batch 2"],
+    conics: Float[Tensor, "*batch 3"],
+    num_tiles_hit: Int[Tensor, "*batch 1"],
+    colors: Float[Tensor, "*batch channels"],
+    opacities: Optional[Float[Tensor, "*batch"]],
+    img_height: int,
+    img_width: int,
+    block_width: int,
+    num_images: int = 1,
+    image_ids: Optional[Int[Tensor, "*batch"]] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Rasterize with downscale-blend (moment-based transmittance tracking).
+
+    Returns (out_img, out_T). No autograd backward — forward only.
+    """
+    assert block_width > 1 and block_width <= 16, "block_width must be between 2 and 16"
+    if colors.dtype == torch.uint8:
+        colors = colors.float() / 255
+
+    if xys.ndimension() != 2 or xys.size(1) != 2:
+        raise ValueError("xys must have dimensions (N, 2)")
+    if colors.ndimension() != 2:
+        raise ValueError("colors must have dimensions (N, D)")
+
+    xys = xys.contiguous()
+    extents = extents.contiguous()
+    conics = conics.contiguous()
+    colors = colors.contiguous()
+    opacities_c = opacities.contiguous() if opacities is not None else None
+
+    num_points = xys.size(0)
+    tile_bounds = (
+        (img_width + block_width - 1) // block_width,
+        (img_height + block_width - 1) // block_width,
+        1,
+    )
+    block = (block_width, block_width, 1)
+    img_size = (img_width, img_height, 1)
+
+    depths = torch.zeros_like(xys[..., 0], device=xys.device)
+
+    num_intersects, gaussian_ids_grouped, tile_offsets = bin_and_group_gaussians_fused(
+        num_points,
+        xys,
+        depths,
+        extents,
+        tile_bounds,
+        block_width,
+        num_images,
+        image_ids,
+    )
+
+    if num_intersects < 1:
+        out_img = torch.zeros(num_images, img_height, img_width, colors.shape[-1], device=xys.device)
+        out_T = torch.zeros(num_images, img_height, img_width, 1, device=xys.device) if opacities is not None else torch.empty(0, device=xys.device)
+        if num_images == 1:
+            out_img = out_img.squeeze(0)
+            if out_T.numel() > 0:
+                out_T = out_T.squeeze(0)
+        return out_img, out_T
+
+    out_img, out_T, _final_idx = _C.rasterize_forward_downscale_blend(
+        tile_bounds,
+        block,
+        img_size,
+        num_images,
+        num_intersects,
+        gaussian_ids_grouped,
+        tile_offsets,
+        xys,
+        conics,
+        colors,
+        opacities_c,
+    )
+
+    if num_images == 1:
+        out_img = out_img.squeeze(0)
+        if out_T is not None and out_T.numel() > 0:
+            out_T = out_T.squeeze(0)
+
+    return out_img, out_T
+
+
 def rasterize_gaussians(
     xys: Float[Tensor, "*batch 2"],
     extents: Float[Tensor, "*batch 2"],

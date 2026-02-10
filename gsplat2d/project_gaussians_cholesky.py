@@ -14,6 +14,7 @@ def project_gaussians_cholesky(
     img_width: int,
     block_width: int,
     opacities: Optional[Float[Tensor, "*batch"]] = None,
+    for_downscale: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     """Project gaussians directly from cholesky decomposition.
 
@@ -22,6 +23,7 @@ def project_gaussians_cholesky(
         means2d: 2D positions
         img_height, img_width: image dimensions
         block_width: tile block width (2-16)
+        for_downscale: use larger snugbox extent for downscale rendering
 
     Returns:
         xys, extents, conics, num_tiles_hit
@@ -34,6 +36,7 @@ def project_gaussians_cholesky(
         img_height,
         img_width,
         block_width,
+        for_downscale,
     )
 
 
@@ -48,6 +51,7 @@ class _ProjectGaussiansCholesky(Function):
         img_height: int,
         img_width: int,
         block_width: int,
+        for_downscale: bool,
     ):
         num_points = cholesky.shape[-2]
         if num_points < 1 or cholesky.shape[-1] != 3:
@@ -66,6 +70,7 @@ class _ProjectGaussiansCholesky(Function):
             img_height,
             img_width,
             block_width,
+            for_downscale,
         )
 
         ctx.img_height = img_height
@@ -105,6 +110,7 @@ class _ProjectGaussiansCholesky(Function):
         return (
             v_cholesky,
             v_mean2d,
+            None,
             None,
             None,
             None,

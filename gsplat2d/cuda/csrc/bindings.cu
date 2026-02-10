@@ -161,7 +161,8 @@ project_gaussians_forward_cholesky_tensor(
     const c10::optional<torch::Tensor> &opacities,
     const unsigned img_height,
     const unsigned img_width,
-    const unsigned block_width
+    const unsigned block_width,
+    bool for_downscale
 ) {
     DEVICE_GUARD(cholesky);
 
@@ -189,6 +190,7 @@ project_gaussians_forward_cholesky_tensor(
         opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr,
         tile_bounds_dim3,
         block_width,
+        for_downscale,
         (float2 *)xys_d.contiguous().data_ptr<float>(),
         (float2 *)extent_d.contiguous().data_ptr<float>(),
         (float3 *)conics_d.contiguous().data_ptr<float>(),
@@ -521,6 +523,90 @@ rasterize_forward_tensor(
     }
 
     return std::make_tuple(out_img, out_T, out_img_dx, out_img_dy, out_img_dxy, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross, final_idx);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+rasterize_forward_downscale_blend_tensor(
+    const std::tuple<int, int, int> tile_bounds,
+    const std::tuple<int, int, int> block,
+    const std::tuple<int, int, int> img_size,
+    const int num_images,
+    const int num_intersects,
+    const torch::Tensor &gaussian_ids_grouped,
+    const torch::Tensor &tile_offsets,
+    const torch::Tensor &xys,
+    const torch::Tensor &conics,
+    const torch::Tensor &colors,
+    const c10::optional<torch::Tensor> &opacities
+) {
+    DEVICE_GUARD(xys);
+    CHECK_INPUT(gaussian_ids_grouped);
+    CHECK_INPUT(tile_offsets);
+    CHECK_INPUT(xys);
+    CHECK_INPUT(conics);
+    CHECK_INPUT(colors);
+    if (opacities.has_value()) {
+        CHECK_INPUT(opacities.value());
+    }
+
+    dim3 tile_bounds_dim3;
+    tile_bounds_dim3.x = std::get<0>(tile_bounds);
+    tile_bounds_dim3.y = std::get<1>(tile_bounds);
+    tile_bounds_dim3.z = std::get<2>(tile_bounds);
+
+    dim3 block_dim3;
+    block_dim3.x = std::get<0>(block);
+    block_dim3.y = std::get<1>(block);
+    block_dim3.z = std::get<2>(block);
+
+    dim3 img_size_dim3;
+    img_size_dim3.x = std::get<0>(img_size);
+    img_size_dim3.y = std::get<1>(img_size);
+    img_size_dim3.z = std::get<2>(img_size);
+
+    const int channels = colors.size(1);
+    const int img_width = img_size_dim3.x;
+    const int img_height = img_size_dim3.y;
+    const int tile_width = tile_bounds_dim3.x;
+    const int tile_height = tile_bounds_dim3.y;
+    const int num_tiles = tile_width * tile_height;
+    const int block_width = block_dim3.x;
+
+    bool have_opacities = opacities.has_value();
+
+    torch::Tensor out_img = torch::zeros(
+        {num_images, img_height, img_width, channels}, xys.options().dtype(torch::kFloat32)
+    );
+    torch::Tensor out_T;
+    if (have_opacities) {
+        out_T = torch::zeros(
+            {num_images, img_height, img_width, 1}, xys.options().dtype(torch::kFloat32)
+        );
+    }
+    torch::Tensor final_idx = torch::zeros(
+        {num_images, img_height, img_width}, xys.options().dtype(torch::kInt32)
+    );
+
+    dim3 grid_dim3(num_images, tile_height, tile_width);
+    rasterize_forward_downscale_blend<<<grid_dim3, block_dim3>>>(
+        num_images,
+        num_tiles,
+        block_width,
+        num_intersects,
+        tile_bounds_dim3,
+        img_size_dim3,
+        gaussian_ids_grouped.contiguous().data_ptr<int32_t>(),
+        tile_offsets.contiguous().data_ptr<int32_t>(),
+        (float2 *)xys.contiguous().data_ptr<float>(),
+        (float3 *)conics.contiguous().data_ptr<float>(),
+        (float3 *)colors.contiguous().data_ptr<float>(),
+        have_opacities ? opacities.value().contiguous().data_ptr<float>() : nullptr,
+        final_idx.contiguous().data_ptr<int>(),
+        (float3 *)out_img.contiguous().data_ptr<float>(),
+        have_opacities ? out_T.contiguous().data_ptr<float>() : nullptr
+    );
+
+    return std::make_tuple(out_img, out_T, final_idx);
 }
 
 std::

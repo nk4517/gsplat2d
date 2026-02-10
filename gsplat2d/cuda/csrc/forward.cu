@@ -59,6 +59,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     const float* __restrict__ opacities,
     const dim3 tile_bounds,
     const unsigned block_width,
+    bool for_downscale,
     float2* __restrict__ xys,
     float2* __restrict__ extent_out,
     float3* __restrict__ conics,
@@ -85,7 +86,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     float3 conic;
     float2 extent;
     float opacity = opacities ? opacities[idx] : 1.0f;
-    bool ok = compute_cov2d_bounds(cov2d_f, opacity, conic, extent);
+    bool ok = compute_cov2d_bounds(cov2d_f, opacity, conic, extent, for_downscale);
     if (!ok)
         return;
 
@@ -356,7 +357,7 @@ __global__ void rasterize_forward_unified(
 
         // process gaussians in the current batch for this pixel
         int batch_size = min(block_size, range.y - batch_start);
-        for (int t = 0; (t < batch_size) && !done; ++t) {
+        for (int t = 0; (t < batch_size) && inside; ++t) {
             const float3 conic = conic_batch[t];
             const float2 xy = xy_batch[t];
             // d = μ - p (classical 3DGS convention: center - pixel)
@@ -366,7 +367,7 @@ __global__ void rasterize_forward_unified(
                                 conic.y * d.x * d.y;
             const float opacity = opacity_batch[t];
             const float alpha = min(0.999f, opacity * __expf(-sigma));
-            if (sigma < 0.f || alpha < 1.f / 255.f) {
+            if (sigma < 0.f || alpha < 1.f / SNUGBOX_ALPHA_INV) {
                 continue;
             }
 
@@ -471,3 +472,415 @@ template __global__ void rasterize_forward_unified<true>(
     const float* __restrict__, int* __restrict__, float3* __restrict__, float* __restrict__,
     float3* __restrict__, float3* __restrict__, float3* __restrict__,
     float* __restrict__, float* __restrict__, float* __restrict__, float* __restrict__);
+
+__global__ void rasterize_forward_downscale_blend_alpha(
+    const uint32_t num_images,
+    const uint32_t num_tiles_per_image,
+    const uint32_t tile_size,
+    const uint32_t n_isects,
+    const dim3 tile_bounds,
+    const dim3 img_size,
+    const int32_t* __restrict__ gaussian_ids_grouped,
+    const int32_t* __restrict__ tile_offsets,
+    const float2* __restrict__ xys,
+    const float3* __restrict__ conics,
+    const float3* __restrict__ colors,
+    const float* __restrict__ opacities,
+    int* __restrict__ final_index,
+    float3* __restrict__ out_img,
+    float* __restrict__ out_T
+) {
+    auto block = cg::this_thread_block();
+    uint32_t image_id = block.group_index().x;
+    int32_t tile_id = block.group_index().y * tile_bounds.x + block.group_index().z;
+    unsigned i =
+        block.group_index().y * tile_size + block.thread_index().y;
+    unsigned j =
+        block.group_index().z * tile_size + block.thread_index().x;
+
+    // Offset per-image buffers
+    const uint32_t pixels_per_image = img_size.x * img_size.y;
+    tile_offsets += image_id * num_tiles_per_image;
+    out_img += image_id * pixels_per_image;
+    if (out_T) out_T += image_id * pixels_per_image;
+    final_index += image_id * pixels_per_image;
+
+    float px = (float)j + 0.5;
+    float py = (float)i + 0.5;
+    int32_t pix_id = i * img_size.x + j;
+
+    bool inside = (i < img_size.y && j < img_size.x);
+    bool done = !inside;
+    // keep not rasterizing threads around for reading data
+
+    // which gaussians to look through in this tile (prefix sum format)
+    const int32_t range_start = tile_offsets[tile_id];
+    const bool is_last_tile = (image_id == num_images - 1) && (tile_id == (int32_t)num_tiles_per_image - 1);
+    const int32_t range_end = is_last_tile ? n_isects : tile_offsets[tile_id + 1];
+    const int2 range = {range_start, range_end};
+
+    const int block_size = block.size();
+    int num_batches = (range.y - range.x + block_size - 1) / block_size;
+
+    __shared__ int32_t id_batch[MAX_BLOCK_SIZE];
+    __shared__ float2 xy_batch[MAX_BLOCK_SIZE];
+    __shared__ float3 conic_batch[MAX_BLOCK_SIZE];
+    __shared__ float opacity_batch[MAX_BLOCK_SIZE];
+    __shared__ float2 sigma_batch[MAX_BLOCK_SIZE];
+    __shared__ float4 nv_batch[MAX_BLOCK_SIZE];
+
+    int cur_idx = 0;
+    int tr = block.thread_rank();
+    float3 pix_out = {0.f, 0.f, 0.f};
+    float pix_T = 1.f;
+
+    // Downscale blend per-pixel state: transmittance as uniform box
+    float T_val = 1.0f;
+    float2 T_xy = {px, py};
+    float2 T_wh = {1.0f, 1.0f};
+
+    constexpr float kMinUvDiff = 0.01f;
+    constexpr float kMaxUvDiff = 1e6f;
+    constexpr float kMinT = 1e-4f;
+
+    // each thread loads one gaussian at a time before rasterizing its designated pixel
+    for (int b = 0; b < num_batches; ++b) {
+        if (__syncthreads_count(!inside) >= block_size) {
+            break;  // end early if entire tile is done
+        }
+
+        int batch_start = range.x + block_size * b;
+        int idx = batch_start + tr;
+        if (idx < range.y) {
+            // each thread fetch 1 gaussian from front to back
+            int32_t g_id = gaussian_ids_grouped[idx];
+            id_batch[tr] = g_id;
+            xy_batch[tr] = xys[g_id];
+            conic_batch[tr] = conics[g_id];
+            opacity_batch[tr] = opacities ? opacities[g_id] : 1.0f;
+
+            // Eigendecomposition of 2x2 precision matrix P = [[a,b],[b,c]]
+            // Eigenvalues: λ = tr(P)/2 ± sqrt((tr(P)/2)² - det(P))
+            // σ_i = 1/sqrt(λ_i), eigenvectors define principal axis frame
+            const float3 cn = conics[g_id];
+            const float prec_a = cn.x, prec_b = cn.y, prec_c = cn.z;
+            const float half_tr = 0.5f * (prec_a + prec_c);
+            const float disc = half_tr * half_tr - (prec_a * prec_c - prec_b * prec_b);
+            const float root = sqrtf(fmaxf(0.f, disc));
+            const float lp1 = half_tr + root;
+            const float lp2 = half_tr - root;
+
+            const float s1 = lp2 > 1e-12f ? rsqrtf(lp2) : 1e6f;
+            const float s2 = lp1 > 1e-12f ? rsqrtf(lp1) : 1e6f;
+            sigma_batch[tr] = {s1, s2};
+
+            float2 ev1 = {prec_b, lp2 - prec_a};
+            float len1 = rsqrtf(ev1.x * ev1.x + ev1.y * ev1.y);
+            if (len1 > 1e12f) { ev1 = {1.f, 0.f}; len1 = 1.f; }
+            float2 ev2 = {lp1 - prec_c, prec_b};
+            float len2 = rsqrtf(ev2.x * ev2.x + ev2.y * ev2.y);
+            if (len2 > 1e12f) { ev2 = {0.f, 1.f}; len2 = 1.f; }
+            nv_batch[tr] = {ev1.x * len1, ev1.y * len1, ev2.x * len2, ev2.y * len2};
+        }
+
+        // wait for other threads to collect the gaussians in batch
+        block.sync();
+
+        // process gaussians in the current batch for this pixel
+        int batch_size = min(block_size, range.y - batch_start);
+        for (int t = 0; (t < batch_size) && inside; ++t) {
+            const float3 conic = conic_batch[t];
+            const float2 xy = xy_batch[t];
+            // d = μ - p (classical 3DGS convention: center - pixel)
+            const float2 d = {xy.x - px, xy.y - py};
+            const float sigma = 0.5f * (conic.x * d.x * d.x +
+                                        conic.z * d.y * d.y) +
+                                conic.y * d.x * d.y;
+            const float opacity = opacity_batch[t];
+            const float alpha = min(0.999f, opacity * __expf(-sigma));
+            if (sigma < 0.f) { // || alpha < 1.f / SNUGBOX_ALPHA_INV) {
+                continue;
+            }
+
+            int32_t g = id_batch[t];
+            const float3 c = colors[g];
+
+            const float2 sig = sigma_batch[t];
+            const float sigma1 = sig.x, sigma2 = sig.y;
+            const float4 nv = nv_batch[t];
+            const float2 nv1 = {nv.x, nv.y};
+            const float2 nv2 = {nv.z, nv.w};
+
+            // Project transmittance window center into gaussian's principal axis frame
+            // uv = R^T * (T_center - gaussian_center), where R = [nv1 | nv2]
+            const float2 dt = {T_xy.x - xy.x, T_xy.y - xy.y};
+            const float2 uv = {nv1.x * dt.x + nv1.y * dt.y,
+                               nv2.x * dt.x + nv2.y * dt.y};
+            // Approximate axis-aligned window in rotated frame via axis swap
+            const bool swap_axes = !(fabsf(nv1.x) > fabsf(nv1.y));
+            const float2 uv_len = swap_axes ? float2{T_wh.y, T_wh.x} : T_wh;
+
+            // Normalized integration bounds: U = u/σ₁, V = v/σ₂
+            const float inv_s1 = sigma1 > 1e-12f ? 1.f / sigma1 : 0.f;
+            const float inv_s2 = sigma2 > 1e-12f ? 1.f / sigma2 : 0.f;
+            const float U1 = (uv.x - 0.5f * uv_len.x) * inv_s1;
+            const float U2 = (uv.x + 0.5f * uv_len.x) * inv_s1;
+            const float V1 = (uv.y - 0.5f * uv_len.y) * inv_s2;
+            const float V2 = (uv.y + 0.5f * uv_len.y) * inv_s2;
+
+            const float du = U2 - U1, dv = V2 - V1;
+
+            // Fallback to scalar alpha for degenerate integration ranges
+            if (du < kMinUvDiff || dv < kMinUvDiff ||
+                du > kMaxUvDiff || dv > kMaxUvDiff) {
+                // Alpha-blending fallback for degenerate integration ranges
+                const float weight = T_val * alpha;
+                pix_out += c * weight;
+                // T_xy and T_wh are not updated in fallback (Appendix B.1: numerical stability)
+                T_val *= (1.f - alpha);
+                if (out_T) pix_T = T_val;
+                if (T_val < kMinT) { done = true; }
+                cur_idx = batch_start + t;
+                continue;
+            }
+
+            // Integrated alpha over transmittance window (eq.9):
+            // α_avg = opacity * ∫∫_window G(u,v) du dv / area
+            // Factorized: ∫G = (σ₁·[Φ(U2)-Φ(U1)]) · (σ₂·[Φ(V2)-Φ(V1)])
+            const float3 mU1 = gaussian_moments_012(U1);
+            const float3 mU2 = gaussian_moments_012(U2);
+            const float3 mV1 = gaussian_moments_012(V1);
+            const float3 mV2 = gaussian_moments_012(V2);
+
+            const float intU_0 = sigma1 * (mU2.x - mU1.x);
+            const float intV_0 = sigma2 * (mV2.x - mV1.x);
+            const float area = uv_len.x * uv_len.y;
+            const float avg_alpha = min(0.999f, opacity * intU_0 * intV_0 / area);
+            if (avg_alpha < 1.f / SNUGBOX_ALPHA_INV_DOWNSCALE) { continue; }
+
+            // Alpha-blending: weight = T_val * avg_alpha
+            const float weight = T_val * avg_alpha;
+            pix_out += c * weight;
+
+            // Higher moments for transmittance window update (eq.10)
+            const float s1_sq = sigma1 * sigma1;
+            const float s2_sq = sigma2 * sigma2;
+            const float intU_1 = s1_sq * (mU2.y - mU1.y);
+            const float intV_1 = s2_sq * (mV2.y - mV1.y);
+            const float intU_2 = s1_sq * sigma1 * (mU2.z - mU1.z);
+            const float intV_2 = s2_sq * sigma2 * (mV2.z - mV1.z);
+
+            // Transmittance moment update
+            const float area_inv = 1.f / area;
+            const float oi = opacity * area_inv;
+            const float toi_intV0 = T_val * oi * intV_0;
+            const float toi_intU0 = T_val * oi * intU_0;
+            const float m_0 = T_val - weight;
+            const float m_1_u = T_val * uv.x - toi_intV0 * intU_1;
+            const float m_1_v = T_val * uv.y - toi_intU0 * intV_1;
+            const float m_2_u = T_val * (uv.x * uv.x + uv_len.x * uv_len.x / 12.f)
+                              - toi_intV0 * intU_2;
+            const float m_2_v = T_val * (uv.y * uv.y + uv_len.y * uv_len.y / 12.f)
+                              - toi_intU0 * intV_2;
+
+            const float inv_m_0 = m_0 > 1e-7f ? 1.f / m_0 : 0.f;
+            T_val = m_0;
+
+            // New window center (eq.11a): μ' = m_1'/m_0', back to screen space
+            const float mu = m_1_u * inv_m_0;
+            const float mv = m_1_v * inv_m_0;
+            T_xy.x = xy.x + mu * nv1.x + mv * nv2.x;
+            T_xy.y = xy.y + mu * nv1.y + mv * nv2.y;
+
+            // New window size (eq.11b): w' = sqrt(12·var'), var' = m_2'/m_0' - μ'²
+            float var_u = m_2_u * inv_m_0 - mu * mu;
+            float var_v = m_2_v * inv_m_0 - mv * mv;
+            var_u = fmaxf(var_u, 0.001f);
+            var_v = fmaxf(var_v, 0.001f);
+            constexpr float sqrt12 = 3.464101615f;
+            if (swap_axes) {
+                T_wh = {sqrt12 * sqrtf(var_v), sqrt12 * sqrtf(var_u)};
+            } else {
+                T_wh = {sqrt12 * sqrtf(var_u), sqrt12 * sqrtf(var_v)};
+            }
+
+            if (out_T) pix_T = T_val;
+            if (T_val < kMinT) { done = true; }
+
+            cur_idx = batch_start + t;
+        }
+    }
+
+    if (inside) {
+        final_index[pix_id] = cur_idx;
+        out_img[pix_id] = pix_out;
+        if (out_T)
+            out_T[pix_id] = pix_T;
+    }
+}
+
+// Weighted sum variant: no transmittance window tracking, just integrate alpha over pixel
+__global__ void rasterize_forward_downscale_blend(
+    const uint32_t num_images,
+    const uint32_t num_tiles_per_image,
+    const uint32_t tile_size,
+    const uint32_t n_isects,
+    const dim3 tile_bounds,
+    const dim3 img_size,
+    const int32_t* __restrict__ gaussian_ids_grouped,
+    const int32_t* __restrict__ tile_offsets,
+    const float2* __restrict__ xys,
+    const float3* __restrict__ conics,
+    const float3* __restrict__ colors,
+    const float* __restrict__ opacities,
+    int* __restrict__ final_index,
+    float3* __restrict__ out_img,
+    float* __restrict__ out_T
+) {
+    auto block = cg::this_thread_block();
+    uint32_t image_id = block.group_index().x;
+    int32_t tile_id = block.group_index().y * tile_bounds.x + block.group_index().z;
+    unsigned i = block.group_index().y * tile_size + block.thread_index().y;
+    unsigned j = block.group_index().z * tile_size + block.thread_index().x;
+
+    const uint32_t pixels_per_image = img_size.x * img_size.y;
+    tile_offsets += image_id * num_tiles_per_image;
+    out_img += image_id * pixels_per_image;
+    if (out_T) out_T += image_id * pixels_per_image;
+    final_index += image_id * pixels_per_image;
+
+    float px = (float)j + 0.5f;
+    float py = (float)i + 0.5f;
+    int32_t pix_id = i * img_size.x + j;
+
+    bool inside = (i < img_size.y && j < img_size.x);
+
+    const int32_t range_start = tile_offsets[tile_id];
+    const bool is_last_tile = (image_id == num_images - 1) && (tile_id == (int32_t)num_tiles_per_image - 1);
+    const int32_t range_end = is_last_tile ? n_isects : tile_offsets[tile_id + 1];
+    const int2 range = {range_start, range_end};
+
+    const int block_size = block.size();
+    int num_batches = (range.y - range.x + block_size - 1) / block_size;
+
+    __shared__ int32_t id_batch[MAX_BLOCK_SIZE];
+    __shared__ float2 xy_batch[MAX_BLOCK_SIZE];
+    __shared__ float3 conic_batch[MAX_BLOCK_SIZE];
+    __shared__ float opacity_batch[MAX_BLOCK_SIZE];
+    __shared__ float2 sigma_batch[MAX_BLOCK_SIZE];
+    __shared__ float4 nv_batch[MAX_BLOCK_SIZE];
+
+    int cur_idx = 0;
+    int tr = block.thread_rank();
+    float3 pix_out = {0.f, 0.f, 0.f};
+    float pix_T = 1.f;
+
+    // Fixed pixel window (no transmittance tracking)
+    const float2 pix_wh = {1.0f, 1.0f};
+
+    constexpr float kMinUvDiff = 0.01f;
+    constexpr float kMaxUvDiff = 1e6f;
+
+    for (int b = 0; b < num_batches; ++b) {
+        __syncthreads();
+
+        int batch_start = range.x + block_size * b;
+        int idx = batch_start + tr;
+        if (idx < range.y) {
+            int32_t g_id = gaussian_ids_grouped[idx];
+            id_batch[tr] = g_id;
+            xy_batch[tr] = xys[g_id];
+            conic_batch[tr] = conics[g_id];
+            opacity_batch[tr] = opacities ? opacities[g_id] : 1.0f;
+
+            const float3 cn = conics[g_id];
+            const float prec_a = cn.x, prec_b = cn.y, prec_c = cn.z;
+            const float half_tr = 0.5f * (prec_a + prec_c);
+            const float disc = half_tr * half_tr - (prec_a * prec_c - prec_b * prec_b);
+            const float root = sqrtf(fmaxf(0.f, disc));
+            const float lp1 = half_tr + root;
+            const float lp2 = half_tr - root;
+
+            const float s1 = lp2 > 1e-6f ? rsqrtf(lp2) : 1e3f;
+            const float s2 = lp1 > 1e-6f ? rsqrtf(lp1) : 1e3f;
+            sigma_batch[tr] = {s1, s2};
+
+            float2 ev1 = {prec_b, lp2 - prec_a};
+            float len1 = rsqrtf(ev1.x * ev1.x + ev1.y * ev1.y);
+            if (len1 > 1e12f) { ev1 = {1.f, 0.f}; len1 = 1.f; }
+            float2 ev2 = {lp1 - prec_c, prec_b};
+            float len2 = rsqrtf(ev2.x * ev2.x + ev2.y * ev2.y);
+            if (len2 > 1e12f) { ev2 = {0.f, 1.f}; len2 = 1.f; }
+            nv_batch[tr] = {ev1.x * len1, ev1.y * len1, ev2.x * len2, ev2.y * len2};
+        }
+
+        block.sync();
+
+        int batch_size = min(block_size, range.y - batch_start);
+        for (int t = 0; t < batch_size && inside; ++t) {
+            const float3 conic = conic_batch[t];
+            const float2 xy = xy_batch[t];
+            const float2 d = {xy.x - px, xy.y - py};
+            const float sigma = 0.5f * (conic.x * d.x * d.x + conic.z * d.y * d.y) + conic.y * d.x * d.y;
+            const float opacity = opacity_batch[t];
+            const float alpha = min(0.999f, opacity * __expf(-sigma));
+            // if (sigma < 0.f || alpha < 1.f / SNUGBOX_ALPHA_INV) { continue; }
+            if (sigma < 0.f) { continue; }
+
+            int32_t g = id_batch[t];
+            const float3 c = colors[g];
+
+            const float2 sig = sigma_batch[t];
+            const float sigma1 = sig.x, sigma2 = sig.y;
+            const float4 nv = nv_batch[t];
+            const float2 nv1 = {nv.x, nv.y};
+            const float2 nv2 = {nv.z, nv.w};
+
+            // Project pixel center into gaussian's principal axis frame
+            const float2 dt = {px - xy.x, py - xy.y};
+            const float2 uv = {nv1.x * dt.x + nv1.y * dt.y, nv2.x * dt.x + nv2.y * dt.y};
+            const bool swap_axes = !(fabsf(nv1.x) > fabsf(nv1.y));
+            const float2 uv_len = swap_axes ? float2{pix_wh.y, pix_wh.x} : pix_wh;
+
+            const float inv_s1 = sigma1 > 1e-12f ? 1.f / sigma1 : 0.f;
+            const float inv_s2 = sigma2 > 1e-12f ? 1.f / sigma2 : 0.f;
+            const float U1 = (uv.x - 0.5f * uv_len.x) * inv_s1;
+            const float U2 = (uv.x + 0.5f * uv_len.x) * inv_s1;
+            const float V1 = (uv.y - 0.5f * uv_len.y) * inv_s2;
+            const float V2 = (uv.y + 0.5f * uv_len.y) * inv_s2;
+
+            const float du = U2 - U1, dv = V2 - V1;
+
+            if (du < kMinUvDiff || dv < kMinUvDiff || du > kMaxUvDiff || dv > kMaxUvDiff) {
+                // Fallback: use point-sampled alpha
+                pix_out += c * alpha;
+                if (out_T) pix_T *= (1.f - alpha);
+                cur_idx = batch_start + t;
+                continue;
+            }
+
+            const float mU1 = gaussian_moment_0(U1);
+            const float mU2 = gaussian_moment_0(U2);
+            const float mV1 = gaussian_moment_0(V1);
+            const float mV2 = gaussian_moment_0(V2);
+
+            const float intU_0 = sigma1 * (mU2 - mU1);
+            const float intV_0 = sigma2 * (mV2 - mV1);
+            const float area = uv_len.x * uv_len.y;
+            const float avg_alpha = fminf(0.999f, fmaxf(0.f, opacity * intU_0 * intV_0 / area));
+            if (!isfinite(avg_alpha) || avg_alpha < 1.f / SNUGBOX_ALPHA_INV_DOWNSCALE) { continue; }
+
+            // Weighted sum: accumulate c * avg_alpha directly
+            pix_out += c * avg_alpha;
+            if (out_T) pix_T *= (1.f - avg_alpha);
+
+            cur_idx = batch_start + t;
+        }
+    }
+
+    if (inside) {
+        final_index[pix_id] = cur_idx;
+        out_img[pix_id] = pix_out;
+        if (out_T) out_T[pix_id] = pix_T;
+    }
+}

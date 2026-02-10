@@ -9,6 +9,32 @@
 
 // SnugBox: alpha threshold (1/255 default)
 constexpr __device__ float SNUGBOX_ALPHA_INV = 255.f;
+// SnugBox for downscale: larger extent for better coverage
+constexpr __device__ float SNUGBOX_ALPHA_INV_DOWNSCALE = 5000.f;
+
+constexpr __device__ float M_SQRT_PI_2 = 1.2533141373155003f;  // sqrt(pi/2)
+constexpr __device__ float M_INV_SQRT_2 = 0.7071067811865475f;  // 1/sqrt(2)
+
+// Fused computation of 0th, 1st, 2nd moments of normalized 1D gaussian
+// at a single evaluation point. Shares exp/erf across all three.
+// Returns {m0, m1, m2} where:
+//   m0 = sqrt(pi/2) * erf(x/sqrt(2))           -- integral of N(0,1)
+//   m1 = 1 - exp(-x^2/2)                        -- integral of u*N(0,1), via expm1f for precision near 0
+//   m2 = m0 - x * exp(-x^2/2)                   -- integral of u^2*N(0,1)
+__forceinline__ __device__ float3 gaussian_moments_012(const float x) {
+    const float half_x_sq = 0.5f * x * x;
+    const float erf_val = erff(x * M_INV_SQRT_2);
+    const float m0 = M_SQRT_PI_2 * erf_val;
+    const float m1 = -expm1f(-half_x_sq);
+    const float e = expf(-half_x_sq);
+    const float m2 = m0 - e * x;
+    return {m0, m1, m2};
+}
+
+// 0th moment only (for weighted sum without transmittance window)
+__forceinline__ __device__ float gaussian_moment_0(const float x) {
+    return M_SQRT_PI_2 * erff(x * M_INV_SQRT_2);
+}
 
 inline __device__ void get_bbox(
     const float2 center,
@@ -46,7 +72,7 @@ inline __device__ void get_tile_bbox(
 }
 
 inline __device__ bool
-compute_cov2d_bounds(const float3 cov2d, float opacity, float3 &conic, float2 &extent) {
+compute_cov2d_bounds(const float3 cov2d, float opacity, float3 &conic, float2 &extent, bool for_downscale = false) {
     // find eigenvalues of 2d covariance matrix
     // expects upper triangular values of cov matrix as float3
     // then compute the radius and conic dimensions
@@ -65,7 +91,8 @@ compute_cov2d_bounds(const float3 cov2d, float opacity, float3 &conic, float2 &e
 
     // SnugBox (arXiv:2412.00578): tight AABB based on opacity threshold alpha >= 1/SNUGBOX_ALPHA
     // t = 2*log(SNUGBOX_ALPHA_INV*opacity), ellipse threshold
-    float t = 2.f * logf(SNUGBOX_ALPHA_INV * opacity);
+    float snugbox_alpha_inv = for_downscale ? SNUGBOX_ALPHA_INV_DOWNSCALE : SNUGBOX_ALPHA_INV;
+    float t = 2.f * logf(snugbox_alpha_inv * opacity);
     if (t <= 0.f) {
         extent = {0.f, 0.f};
         return true;  // opacity too low, Gaussian invisible

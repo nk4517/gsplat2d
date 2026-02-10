@@ -26,6 +26,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     const float* __restrict__ opacities,
     const dim3 tile_bounds,
     const unsigned block_width,
+    bool for_downscale,
     float2* __restrict__ xys,
     float2* __restrict__ extents,
     float3* __restrict__ conics,
@@ -99,4 +100,22 @@ __global__ void rasterize_forward_unified(
     float* __restrict__ out_T_dy,   // nullptr if opacities is nullptr
     float* __restrict__ out_T_dxy,  // nullptr if opacities is nullptr
     float* __restrict__ out_S_xy_cross  // nullptr if opacities is nullptr, needed for backward
+);
+
+__global__ void rasterize_forward_downscale_blend(
+    const uint32_t num_images,
+    const uint32_t num_tiles_per_image,
+    const uint32_t tile_size,
+    const uint32_t n_isects,
+    const dim3 tile_bounds,
+    const dim3 img_size,
+    const int32_t* __restrict__ gaussian_ids_grouped,
+    const int32_t* __restrict__ tile_offsets,
+    const float2* __restrict__ xys,
+    const float3* __restrict__ conics,
+    const float3* __restrict__ colors,
+    const float* __restrict__ opacities,
+    int* __restrict__ final_index,
+    float3* __restrict__ out_img,
+    float* __restrict__ out_T
 );
