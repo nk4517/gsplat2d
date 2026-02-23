@@ -24,11 +24,12 @@ __global__ void project_gaussians_backward_kernel_cholesky(
     const float3* __restrict__ conics,
     const float2* __restrict__ v_xy,
     const float3* __restrict__ v_conic,
+    unsigned extras,
     float3* __restrict__ v_cholesky,
     float2* __restrict__ v_mean2d
 );
 
-template<bool WITH_UPSCALE_GRADS>
+template<bool WITH_T, bool WITH_UPSCALE_GRADS>
 __global__ void rasterize_backward_kernel_unified(
     const uint32_t num_images,
     const uint32_t num_tiles_per_image,
@@ -36,6 +37,7 @@ __global__ void rasterize_backward_kernel_unified(
     const uint32_t n_isects,
     const dim3 tile_bounds,
     const dim3 img_size,
+    const unsigned extras,
     const int32_t* __restrict__ gaussian_ids_grouped,
     const int32_t* __restrict__ tile_offsets,
     const float2* __restrict__ xys,
@@ -48,14 +50,14 @@ __global__ void rasterize_backward_kernel_unified(
     const float* __restrict__ out_T_dy,
     const float* __restrict__ out_T_dxy,
     const float* __restrict__ out_S_xy_cross,
-    const float3* __restrict__ v_output,
-    const float* __restrict__ v_T,
-    const float3* __restrict__ v_output_dx,
-    const float3* __restrict__ v_output_dy,
-    const float3* __restrict__ v_output_dxy,
-    const float* __restrict__ v_T_dx,
-    const float* __restrict__ v_T_dy,
-    const float* __restrict__ v_T_dxy,
+    const float3* __restrict__ v_out_img,
+    const float3* __restrict__ v_out_img_dx,
+    const float3* __restrict__ v_out_img_dy,
+    const float3* __restrict__ v_out_img_dxy,
+    const float* __restrict__ v_out_T,
+    const float* __restrict__ v_out_T_dx,
+    const float* __restrict__ v_out_T_dy,
+    const float* __restrict__ v_out_T_dxy,
     float2* __restrict__ v_xy,
     float2* __restrict__ v_xy_abs,
     float3* __restrict__ v_conic,

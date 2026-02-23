@@ -162,7 +162,7 @@ project_gaussians_forward_cholesky_tensor(
     const unsigned img_height,
     const unsigned img_width,
     const unsigned block_width,
-    bool for_downscale
+    unsigned extras
 ) {
     DEVICE_GUARD(cholesky);
 
@@ -190,7 +190,7 @@ project_gaussians_forward_cholesky_tensor(
         opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr,
         tile_bounds_dim3,
         block_width,
-        for_downscale,
+        extras,
         (float2 *)xys_d.contiguous().data_ptr<float>(),
         (float2 *)extent_d.contiguous().data_ptr<float>(),
         (float3 *)conics_d.contiguous().data_ptr<float>(),
@@ -211,7 +211,8 @@ project_gaussians_backward_cholesky_tensor(
     torch::Tensor &cholesky,
     torch::Tensor &conics,
     torch::Tensor &v_xy,
-    torch::Tensor &v_conic
+    torch::Tensor &v_conic,
+    unsigned extras
 ){
     DEVICE_GUARD(conics);
 
@@ -230,6 +231,7 @@ project_gaussians_backward_cholesky_tensor(
         (float3 *)conics.contiguous().data_ptr<float>(),
         (float2 *)v_xy.contiguous().data_ptr<float>(),
         (float3 *)v_conic.contiguous().data_ptr<float>(),
+        extras,
         (float3 *)v_cholesky.contiguous().data_ptr<float>(),
         (float2 *)v_mean2d.contiguous().data_ptr<float>()
     );
@@ -423,13 +425,15 @@ rasterize_forward_tensor(
     const int num_tiles = tile_width * tile_height;
     const int block_width = block_dim3.x;
 
-    torch::Tensor out_img = torch::zeros(
-        {num_images, img_height, img_width, channels}, xys.options().dtype(torch::kFloat32)
-    );
+    bool compute_upscale_grads = extras & EXTRAS_RASTERIZE_UPSCALE_GRADS;
+    bool compute_T = extras & EXTRAS_RASTERIZE_T;
 
-    bool compute_T = extras & RASTERIZE_EXTRAS_T;
-    bool compute_upscale_grads = extras & RASTERIZE_EXTRAS_UPSCALE_GRADS;
-    bool compute_T_upscale = compute_T && compute_upscale_grads;
+    torch::Tensor out_img = torch::zeros(
+        {num_images, img_height, img_width, 3}, xys.options().dtype(torch::kFloat32)
+    );
+    torch::Tensor final_idx = torch::zeros(
+        {num_images, img_height, img_width}, xys.options().dtype(torch::kInt32)
+    );
 
     torch::Tensor out_T;
     if (compute_T) {
@@ -437,24 +441,21 @@ rasterize_forward_tensor(
             {num_images, img_height, img_width, 1}, xys.options().dtype(torch::kFloat32)
         );
     }
-    torch::Tensor final_idx = torch::zeros(
-        {num_images, img_height, img_width}, xys.options().dtype(torch::kInt32)
-    );
 
     torch::Tensor out_img_dx, out_img_dy, out_img_dxy;
     torch::Tensor out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross;
 
     if (compute_upscale_grads) {
         out_img_dx = torch::zeros(
-            {num_images, img_height, img_width, channels}, xys.options().dtype(torch::kFloat32)
+            {num_images, img_height, img_width, 3}, xys.options().dtype(torch::kFloat32)
         );
         out_img_dy = torch::zeros(
-            {num_images, img_height, img_width, channels}, xys.options().dtype(torch::kFloat32)
+            {num_images, img_height, img_width, 3}, xys.options().dtype(torch::kFloat32)
         );
         out_img_dxy = torch::zeros(
-            {num_images, img_height, img_width, channels}, xys.options().dtype(torch::kFloat32)
+            {num_images, img_height, img_width, 3}, xys.options().dtype(torch::kFloat32)
         );
-        if (compute_T_upscale) {
+        if (compute_T) {
             out_T_dx = torch::zeros(
                 {num_images, img_height, img_width, 1}, xys.options().dtype(torch::kFloat32)
             );
@@ -468,61 +469,44 @@ rasterize_forward_tensor(
                 {num_images, img_height, img_width, 1}, xys.options().dtype(torch::kFloat32)
             );
         }
-
-        dim3 grid_dim3(num_images, tile_height, tile_width);
-        rasterize_forward_unified<true><<<grid_dim3, block_dim3>>>(
-            num_images,
-            num_tiles,
-            block_width,
-            num_intersects,
-	        tile_bounds_dim3,
-	        img_size_dim3,
-	        gaussian_ids_grouped.contiguous().data_ptr<int32_t>(),
-	        tile_offsets.contiguous().data_ptr<int32_t>(),
-	        (float2 *)xys.contiguous().data_ptr<float>(),
-	        (float3 *)conics.contiguous().data_ptr<float>(),
-	        (float3 *)colors.contiguous().data_ptr<float>(),
-            opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr,
-	        final_idx.contiguous().data_ptr<int>(),
-	        (float3 *)out_img.contiguous().data_ptr<float>(),
-            compute_T ? out_T.contiguous().data_ptr<float>() : nullptr,
-	        (float3 *)out_img_dx.contiguous().data_ptr<float>(),
-	        (float3 *)out_img_dy.contiguous().data_ptr<float>(),
-	        (float3 *)out_img_dxy.contiguous().data_ptr<float>(),
-	        compute_T_upscale ? out_T_dx.contiguous().data_ptr<float>() : nullptr,
-	        compute_T_upscale ? out_T_dy.contiguous().data_ptr<float>() : nullptr,
-	        compute_T_upscale ? out_T_dxy.contiguous().data_ptr<float>() : nullptr,
-	        compute_T_upscale ? out_S_xy_cross.contiguous().data_ptr<float>() : nullptr
-        );
-    } else {
-        dim3 grid_dim3(num_images, tile_height, tile_width);
-        rasterize_forward_unified<false><<<grid_dim3, block_dim3>>>(
-            num_images,
-            num_tiles,
-            block_width,
-            num_intersects,
-            tile_bounds_dim3,
-            img_size_dim3,
-            gaussian_ids_grouped.contiguous().data_ptr<int32_t>(),
-            tile_offsets.contiguous().data_ptr<int32_t>(),
-            (float2 *)xys.contiguous().data_ptr<float>(),
-            (float3 *)conics.contiguous().data_ptr<float>(),
-            (float3 *)colors.contiguous().data_ptr<float>(),
-            opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr,
-            final_idx.contiguous().data_ptr<int>(),
-            (float3 *)out_img.contiguous().data_ptr<float>(),
-            compute_T ? out_T.contiguous().data_ptr<float>() : nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr
-        );
     }
 
-    return std::make_tuple(out_img, out_T, out_img_dx, out_img_dy, out_img_dxy, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross, final_idx);
+    dim3 grid_dim3(num_images, tile_height, tile_width);
+
+#define LAUNCH_RASTERIZE_FWD(WITH_T_VAL, WITH_UPSCALE_VAL) \
+    rasterize_forward_unified<WITH_T_VAL, WITH_UPSCALE_VAL><<<grid_dim3, block_dim3>>>( \
+        num_images, num_tiles, block_width, num_intersects, \
+        tile_bounds_dim3, img_size_dim3, extras, \
+        gaussian_ids_grouped.contiguous().data_ptr<int32_t>(), \
+        tile_offsets.contiguous().data_ptr<int32_t>(), \
+        (float2 *)xys.contiguous().data_ptr<float>(), \
+        (float3 *)conics.contiguous().data_ptr<float>(), \
+        (float3 *)colors.contiguous().data_ptr<float>(), \
+        opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr, \
+        final_idx.contiguous().data_ptr<int>(), \
+        (float3 *)out_img.contiguous().data_ptr<float>(), \
+        out_img_dx.defined() ? (float3 *)out_img_dx.contiguous().data_ptr<float>() : nullptr, \
+        out_img_dy.defined() ? (float3 *)out_img_dy.contiguous().data_ptr<float>() : nullptr, \
+        out_img_dxy.defined() ? (float3 *)out_img_dxy.contiguous().data_ptr<float>() : nullptr, \
+        out_T.defined() ? out_T.contiguous().data_ptr<float>() : nullptr, \
+        out_T_dx.defined() ? out_T_dx.contiguous().data_ptr<float>() : nullptr, \
+        out_T_dy.defined() ? out_T_dy.contiguous().data_ptr<float>() : nullptr, \
+        out_T_dxy.defined() ? out_T_dxy.contiguous().data_ptr<float>() : nullptr, \
+        out_S_xy_cross.defined() ? out_S_xy_cross.contiguous().data_ptr<float>() : nullptr \
+    )
+
+    if (compute_T && compute_upscale_grads) {
+        LAUNCH_RASTERIZE_FWD(true, true);
+    } else if (compute_T) {
+        LAUNCH_RASTERIZE_FWD(true, false);
+    } else if (compute_upscale_grads) {
+        LAUNCH_RASTERIZE_FWD(false, true);
+    } else {
+        LAUNCH_RASTERIZE_FWD(false, false);
+    }
+#undef LAUNCH_RASTERIZE_FWD
+
+    return std::make_tuple(out_img, out_img_dx, out_img_dy, out_img_dxy, out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross, final_idx);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -635,14 +619,14 @@ std::
         const c10::optional<torch::Tensor> &out_T_dy,
         const c10::optional<torch::Tensor> &out_T_dxy,
         const c10::optional<torch::Tensor> &out_S_xy_cross,
-        const torch::Tensor &v_output,
-        const c10::optional<torch::Tensor> &v_T,
-        const c10::optional<torch::Tensor> &v_output_dx,
-        const c10::optional<torch::Tensor> &v_output_dy,
-        const c10::optional<torch::Tensor> &v_output_dxy,
-        const c10::optional<torch::Tensor> &v_T_dx,
-        const c10::optional<torch::Tensor> &v_T_dy,
-        const c10::optional<torch::Tensor> &v_T_dxy,
+        const torch::Tensor &v_out_img,
+        const c10::optional<torch::Tensor> &v_out_img_dx,
+        const c10::optional<torch::Tensor> &v_out_img_dy,
+        const c10::optional<torch::Tensor> &v_out_img_dxy,
+        const c10::optional<torch::Tensor> &v_out_T,
+        const c10::optional<torch::Tensor> &v_out_T_dx,
+        const c10::optional<torch::Tensor> &v_out_T_dy,
+        const c10::optional<torch::Tensor> &v_out_T_dxy,
         unsigned extras
     ) {
     DEVICE_GUARD(xys);
@@ -674,7 +658,7 @@ std::
     const int channels = colors.size(1);
 
     torch::Tensor v_xy = torch::zeros({num_points, 2}, xys.options());
-    torch::Tensor v_xy_abs = (extras & RASTERIZE_EXTRAS_XY_ABS)
+    torch::Tensor v_xy_abs = (extras & EXTRAS_RASTERIZE_XY_ABS)
         ? torch::zeros({num_points, 2}, xys.options())
         : torch::Tensor();
     torch::Tensor v_conic = torch::zeros({num_points, 3}, xys.options());
@@ -684,77 +668,52 @@ std::
         ? torch::zeros({num_points}, xys.options())
         : torch::Tensor();
 
-    if (v_output_dx.has_value()) {
-        dim3 grid_dim(num_images, tile_height, tile_width);
-        rasterize_backward_kernel_unified<true><<<grid_dim, block_dim>>>(
-            num_images,
-            num_tiles,
-            block_width,
-            num_intersects,
-            tile_bounds,
-            img_size,
-            gaussians_ids_grouped.contiguous().data_ptr<int>(),
-            tile_offsets.contiguous().data_ptr<int32_t>(),
-            (float2 *)xys.contiguous().data_ptr<float>(),
-            (float3 *)conics.contiguous().data_ptr<float>(),
-            (float3 *)colors.contiguous().data_ptr<float>(),
-            opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr,
-            final_idx.contiguous().data_ptr<int>(),
-            out_T.has_value() ? out_T.value().contiguous().data_ptr<float>() : nullptr,
-            out_T_dx.has_value() ? out_T_dx.value().contiguous().data_ptr<float>() : nullptr,
-            out_T_dy.has_value() ? out_T_dy.value().contiguous().data_ptr<float>() : nullptr,
-            out_T_dxy.has_value() ? out_T_dxy.value().contiguous().data_ptr<float>() : nullptr,
-            out_S_xy_cross.has_value() ? out_S_xy_cross.value().contiguous().data_ptr<float>() : nullptr,
-            (float3 *)v_output.contiguous().data_ptr<float>(),
-            v_T.has_value() ? v_T.value().contiguous().data_ptr<float>() : nullptr,
-            (float3 *)v_output_dx.value().contiguous().data_ptr<float>(),
-            (float3 *)v_output_dy.value().contiguous().data_ptr<float>(),
-            (float3 *)v_output_dxy.value().contiguous().data_ptr<float>(),
-            v_T_dx.has_value() ? v_T_dx.value().contiguous().data_ptr<float>() : nullptr,
-            v_T_dy.has_value() ? v_T_dy.value().contiguous().data_ptr<float>() : nullptr,
-            v_T_dxy.has_value() ? v_T_dxy.value().contiguous().data_ptr<float>() : nullptr,
-            (float2 *)v_xy.contiguous().data_ptr<float>(),
-            v_xy_abs.defined() ? (float2 *)v_xy_abs.contiguous().data_ptr<float>() : nullptr,
-            (float3 *)v_conic.contiguous().data_ptr<float>(),
-            (float3 *)v_colors.contiguous().data_ptr<float>(),
-            opacities.has_value() ? v_opacity.contiguous().data_ptr<float>() : nullptr
-        );
+    bool compute_T = extras & EXTRAS_RASTERIZE_T;
+    bool compute_upscale = v_out_img_dx.has_value();
+
+#define LAUNCH_RASTERIZE_BWD(WITH_T_VAL, WITH_UPSCALE_VAL) \
+    rasterize_backward_kernel_unified<WITH_T_VAL, WITH_UPSCALE_VAL><<<grid_dim, block_dim>>>( \
+        num_images, num_tiles, block_width, num_intersects, \
+        tile_bounds, img_size, extras, \
+        gaussians_ids_grouped.contiguous().data_ptr<int>(), \
+        tile_offsets.contiguous().data_ptr<int32_t>(), \
+        (float2 *)xys.contiguous().data_ptr<float>(), \
+        (float3 *)conics.contiguous().data_ptr<float>(), \
+        (float3 *)colors.contiguous().data_ptr<float>(), \
+        opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr, \
+        final_idx.contiguous().data_ptr<int>(), \
+        out_T.has_value() ? out_T.value().contiguous().data_ptr<float>() : nullptr, \
+        out_T_dx.has_value() ? out_T_dx.value().contiguous().data_ptr<float>() : nullptr, \
+        out_T_dy.has_value() ? out_T_dy.value().contiguous().data_ptr<float>() : nullptr, \
+        out_T_dxy.has_value() ? out_T_dxy.value().contiguous().data_ptr<float>() : nullptr, \
+        out_S_xy_cross.has_value() ? out_S_xy_cross.value().contiguous().data_ptr<float>() : nullptr, \
+        (float3 *)v_out_img.contiguous().data_ptr<float>(), \
+        v_out_img_dx.has_value() ? (float3 *)v_out_img_dx.value().contiguous().data_ptr<float>() : nullptr, \
+        v_out_img_dy.has_value() ? (float3 *)v_out_img_dy.value().contiguous().data_ptr<float>() : nullptr, \
+        v_out_img_dxy.has_value() ? (float3 *)v_out_img_dxy.value().contiguous().data_ptr<float>() : nullptr, \
+        v_out_T.has_value() ? v_out_T.value().contiguous().data_ptr<float>() : nullptr, \
+        v_out_T_dx.has_value() ? v_out_T_dx.value().contiguous().data_ptr<float>() : nullptr, \
+        v_out_T_dy.has_value() ? v_out_T_dy.value().contiguous().data_ptr<float>() : nullptr, \
+        v_out_T_dxy.has_value() ? v_out_T_dxy.value().contiguous().data_ptr<float>() : nullptr, \
+        (float2 *)v_xy.contiguous().data_ptr<float>(), \
+        v_xy_abs.defined() ? (float2 *)v_xy_abs.contiguous().data_ptr<float>() : nullptr, \
+        (float3 *)v_conic.contiguous().data_ptr<float>(), \
+        (float3 *)v_colors.contiguous().data_ptr<float>(), \
+        opacities.has_value() ? v_opacity.contiguous().data_ptr<float>() : nullptr \
+    )
+
+    dim3 grid_dim(num_images, tile_height, tile_width);
+    if (compute_T && compute_upscale) {
+        LAUNCH_RASTERIZE_BWD(true, true);
+    } else if (compute_T) {
+        LAUNCH_RASTERIZE_BWD(true, false);
+    } else if (compute_upscale) {
+        LAUNCH_RASTERIZE_BWD(false, true);
     } else {
-        dim3 grid_dim(num_images, tile_height, tile_width);
-        rasterize_backward_kernel_unified<false><<<grid_dim, block_dim>>>(
-            num_images,
-            num_tiles,
-            block_width,
-            num_intersects,
-            tile_bounds,
-            img_size,
-            gaussians_ids_grouped.contiguous().data_ptr<int>(),
-            tile_offsets.contiguous().data_ptr<int32_t>(),
-            (float2 *)xys.contiguous().data_ptr<float>(),
-            (float3 *)conics.contiguous().data_ptr<float>(),
-            (float3 *)colors.contiguous().data_ptr<float>(),
-            opacities.has_value() ? opacities.value().contiguous().data_ptr<float>() : nullptr,
-            final_idx.contiguous().data_ptr<int>(),
-            out_T.has_value() ? out_T.value().contiguous().data_ptr<float>() : nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            (float3 *)v_output.contiguous().data_ptr<float>(),
-            v_T.has_value() ? v_T.value().contiguous().data_ptr<float>() : nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            (float2 *)v_xy.contiguous().data_ptr<float>(),
-            v_xy_abs.defined() ? (float2 *)v_xy_abs.contiguous().data_ptr<float>() : nullptr,
-            (float3 *)v_conic.contiguous().data_ptr<float>(),
-            (float3 *)v_colors.contiguous().data_ptr<float>(),
-            opacities.has_value() ? v_opacity.contiguous().data_ptr<float>() : nullptr
-        );
+        LAUNCH_RASTERIZE_BWD(false, false);
     }
+#undef LAUNCH_RASTERIZE_BWD
 
     return std::make_tuple(v_xy, v_xy_abs, v_conic, v_colors, v_opacity);
 }
+

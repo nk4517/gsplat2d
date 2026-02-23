@@ -17,8 +17,11 @@
     } while (0)
 
 enum RasterizeExtras : unsigned {
-    RASTERIZE_EXTRAS_NONE = 0,
-    RASTERIZE_EXTRAS_T = 1 << 0,           // compute transmittance T
-    RASTERIZE_EXTRAS_UPSCALE_GRADS = 1 << 1,  // compute derivatives for upscale
-    RASTERIZE_EXTRAS_XY_ABS = 1 << 2       // compute v_xy_abs for regularization
+    EXTRAS_NONE = 0,
+    EXTRAS_RASTERIZE_T = 1 << 0,           // compute transmittance T
+    EXTRAS_RASTERIZE_UPSCALE_GRADS = 1 << 1,  // compute derivatives for upscale
+    EXTRAS_RASTERIZE_XY_ABS = 1 << 2,      // compute v_xy_abs for regularization
+    EXTRAS_RAW_CHOLESKY = 1 << 3,  // apply softplus to L11,L22 inside CUDA kernels
+    EXTRAS_FOR_DOWNSCALE = 1 << 4,  // use larger snugbox extent for downscale blend
+    EXTRAS_RAW_RGBA = 1 << 5       // apply sigmoid to colors inside CUDA kernels
 };

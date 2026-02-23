@@ -63,7 +63,7 @@ project_gaussians_forward_cholesky_tensor(
     const unsigned img_height,
     const unsigned img_width,
     const unsigned block_width,
-    bool for_downscale = false
+    unsigned extras = 0
 );
 
 std::tuple<torch::Tensor, torch::Tensor>
@@ -73,7 +73,8 @@ project_gaussians_backward_cholesky_tensor(
     torch::Tensor &cholesky,
     torch::Tensor &conics,
     torch::Tensor &v_xy,
-    torch::Tensor &v_conic
+    torch::Tensor &v_conic,
+    unsigned extras = 0
 );
 
 std::tuple<torch::Tensor, torch::Tensor> map_gaussian_to_intersects_tensor(
@@ -106,16 +107,16 @@ bin_and_group_gaussians_fused_tensor(
 );
 
 std::tuple<
-    torch::Tensor, // output img
-    torch::Tensor, // output T - optional, empty if opacities not provided
-    torch::Tensor, // output img_dx
-    torch::Tensor, // output img_dy
-    torch::Tensor, // output img_dxy
+    torch::Tensor, // output img (RGB)
+    torch::Tensor, // output img_dx (RGB)
+    torch::Tensor, // output img_dy (RGB)
+    torch::Tensor, // output img_dxy (RGB)
+    torch::Tensor, // output T
     torch::Tensor, // output T_dx
     torch::Tensor, // output T_dy
     torch::Tensor, // output T_dxy
     torch::Tensor, // output S_xy_cross
-    torch::Tensor // output final_idx
+    torch::Tensor  // output final_idx
 > rasterize_forward_tensor(
     const std::tuple<int, int, int> tile_bounds,
     const std::tuple<int, int, int> block,
@@ -175,13 +176,13 @@ std::
         const c10::optional<torch::Tensor> &out_T_dy,
         const c10::optional<torch::Tensor> &out_T_dxy,
         const c10::optional<torch::Tensor> &out_S_xy_cross,
-        const torch::Tensor &v_output,
-        const c10::optional<torch::Tensor> &v_T,
-        const c10::optional<torch::Tensor> &v_output_dx,
-        const c10::optional<torch::Tensor> &v_output_dy,
-        const c10::optional<torch::Tensor> &v_output_dxy,
-        const c10::optional<torch::Tensor> &v_T_dx,
-        const c10::optional<torch::Tensor> &v_T_dy,
-        const c10::optional<torch::Tensor> &v_T_dxy,
+        const torch::Tensor &v_out_img,
+        const c10::optional<torch::Tensor> &v_out_img_dx,
+        const c10::optional<torch::Tensor> &v_out_img_dy,
+        const c10::optional<torch::Tensor> &v_out_img_dxy,
+        const c10::optional<torch::Tensor> &v_out_T,
+        const c10::optional<torch::Tensor> &v_out_T_dx,
+        const c10::optional<torch::Tensor> &v_out_T_dy,
+        const c10::optional<torch::Tensor> &v_out_T_dxy,
         unsigned extras
     );

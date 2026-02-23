@@ -34,6 +34,7 @@ __global__ void project_gaussians_backward_kernel_cholesky(
     const float3* __restrict__ conics,
     const float2* __restrict__ v_xy,
     const float3* __restrict__ v_conic,
+    unsigned extras,
     float3* __restrict__ v_cholesky,
     float2* __restrict__ v_mean2d
 ) {
@@ -55,9 +56,12 @@ __global__ void project_gaussians_backward_kernel_cholesky(
     // v_l21 = l11*v_b + 2*l21*v_c
     // v_l22 = 2*l22*v_c
     float3 chol = cholesky[idx];
-    float l11 = chol.x;
+    float raw_x = chol.x;
+    float raw_z = chol.z;
+    const bool raw_cholesky = extras & EXTRAS_RAW_CHOLESKY;
+    float l11 = raw_cholesky ? log1pf(expf(raw_x)) : raw_x;
     float l21 = chol.y;
-    float l22 = chol.z;
+    float l22 = raw_cholesky ? log1pf(expf(raw_z)) : raw_z;
     float v_a = v_cov2d.x;
     float v_b = v_cov2d.y;
     float v_c = v_cov2d.z;
@@ -65,6 +69,14 @@ __global__ void project_gaussians_backward_kernel_cholesky(
     float v_l11 = 2.f * l11 * v_a + l21 * v_b;
     float v_l21 = l11 * v_b + 2.f * l21 * v_c;
     float v_l22 = 2.f * l22 * v_c;
+
+    // Chain through softplus derivative: d(softplus(x))/dx = sigmoid(x)
+    if (raw_cholesky) {
+        float sig_x = 1.f / (1.f + expf(-raw_x));
+        float sig_z = 1.f / (1.f + expf(-raw_z));
+        v_l11 *= sig_x;
+        v_l22 *= sig_z;
+    }
 
     bool all_finite = isfinite(v_l11) & isfinite(v_l21) & isfinite(v_l22);
     v_cholesky[idx] = all_finite ? float3{v_l11, v_l21, v_l22} : float3{0.f, 0.f, 0.f};
@@ -253,7 +265,7 @@ __global__ void project_gaussians_backward_kernel_cholesky(
  */
 
 
-template<bool WITH_UPSCALE_GRADS>
+template<bool WITH_T, bool WITH_UPSCALE_GRADS>
 __global__ void rasterize_backward_kernel_unified(
     const uint32_t num_images,
     const uint32_t num_tiles_per_image,
@@ -261,6 +273,7 @@ __global__ void rasterize_backward_kernel_unified(
     const uint32_t n_isects,
     const dim3 tile_bounds,
     const dim3 img_size,
+    const unsigned extras,
     const int32_t* __restrict__ gaussian_ids_grouped,
     const int32_t* __restrict__ tile_offsets,
     const float2* __restrict__ xys,
@@ -273,14 +286,14 @@ __global__ void rasterize_backward_kernel_unified(
     const float* __restrict__ out_T_dy,
     const float* __restrict__ out_T_dxy,
     const float* __restrict__ out_S_xy_cross,
-    const float3* __restrict__ v_output,
-    const float* __restrict__ v_T,
-    const float3* __restrict__ v_output_dx,
-    const float3* __restrict__ v_output_dy,
-    const float3* __restrict__ v_output_dxy,
-    const float* __restrict__ v_T_dx,
-    const float* __restrict__ v_T_dy,
-    const float* __restrict__ v_T_dxy,
+    const float3* __restrict__ v_out_img,
+    const float3* __restrict__ v_out_img_dx,
+    const float3* __restrict__ v_out_img_dy,
+    const float3* __restrict__ v_out_img_dxy,
+    const float* __restrict__ v_out_T,
+    const float* __restrict__ v_out_T_dx,
+    const float* __restrict__ v_out_T_dy,
+    const float* __restrict__ v_out_T_dxy,
     float2* __restrict__ v_xy,
     float2* __restrict__ v_xy_abs,
     float3* __restrict__ v_conic,
@@ -299,19 +312,25 @@ __global__ void rasterize_backward_kernel_unified(
     const uint32_t pixels_per_image = img_size.x * img_size.y;
     tile_offsets += image_id * num_tiles_per_image;
     final_index += image_id * pixels_per_image;
-    if (out_T) out_T += image_id * pixels_per_image;
-    if (out_T_dx) out_T_dx += image_id * pixels_per_image;
-    if (out_T_dy) out_T_dy += image_id * pixels_per_image;
-    if (out_T_dxy) out_T_dxy += image_id * pixels_per_image;
-    if (out_S_xy_cross) out_S_xy_cross += image_id * pixels_per_image;
-    v_output += image_id * pixels_per_image;
-    if (v_T) v_T += image_id * pixels_per_image;
-    if (v_output_dx) v_output_dx += image_id * pixels_per_image;
-    if (v_output_dy) v_output_dy += image_id * pixels_per_image;
-    if (v_output_dxy) v_output_dxy += image_id * pixels_per_image;
-    if (v_T_dx) v_T_dx += image_id * pixels_per_image;
-    if (v_T_dy) v_T_dy += image_id * pixels_per_image;
-    if (v_T_dxy) v_T_dxy += image_id * pixels_per_image;
+    v_out_img += image_id * pixels_per_image;
+    if constexpr (WITH_UPSCALE_GRADS) {
+        v_out_img_dx += image_id * pixels_per_image;
+        v_out_img_dy += image_id * pixels_per_image;
+        v_out_img_dxy += image_id * pixels_per_image;
+    }
+    if constexpr (WITH_T) {
+        out_T += image_id * pixels_per_image;
+        v_out_T += image_id * pixels_per_image;
+        if constexpr (WITH_UPSCALE_GRADS) {
+            out_T_dx += image_id * pixels_per_image;
+            out_T_dy += image_id * pixels_per_image;
+            out_T_dxy += image_id * pixels_per_image;
+            out_S_xy_cross += image_id * pixels_per_image;
+            v_out_T_dx += image_id * pixels_per_image;
+            v_out_T_dy += image_id * pixels_per_image;
+            v_out_T_dxy += image_id * pixels_per_image;
+        }
+    }
 
     const float px = (float)j + 0.5;
     const float py = (float)i + 0.5;
@@ -334,18 +353,24 @@ __global__ void rasterize_backward_kernel_unified(
     __shared__ float3 rgbs_batch[MAX_BLOCK_SIZE];
     __shared__ float opacity_batch[MAX_BLOCK_SIZE];
 
-    const float3 v_out = v_output[pix_id];
-    const float v_T_val = v_T ? v_T[pix_id] : 0.f;
-    const float pix_T = out_T ? out_T[pix_id] : 1.f;
-    const float v_T_pix_T = v_T_val * pix_T;
-
+    const float3 v_out = v_out_img[pix_id];
+    float v_T_val = 0.f;
     float v_T_dx_val = 0.f, v_T_dy_val = 0.f, v_T_dxy_val = 0.f;
     float S_x = 0.f, S_y = 0.f, S_xy = 0.f;
+    float3 v_dx = {0.f, 0.f, 0.f}, v_dy = {0.f, 0.f, 0.f}, v_dxy = {0.f, 0.f, 0.f};
+    float pix_T = 1.f;
     if constexpr (WITH_UPSCALE_GRADS) {
-        if (v_T_dx) {
-            v_T_dx_val = v_T_dx[pix_id];
-            v_T_dy_val = v_T_dy[pix_id];
-            v_T_dxy_val = v_T_dxy[pix_id];
+        v_dx = v_out_img_dx[pix_id];
+        v_dy = v_out_img_dy[pix_id];
+        v_dxy = v_out_img_dxy[pix_id];
+    }
+    if constexpr (WITH_T) {
+        pix_T = out_T[pix_id];
+        v_T_val = v_out_T[pix_id];
+        if constexpr (WITH_UPSCALE_GRADS) {
+            v_T_dx_val = v_out_T_dx[pix_id];
+            v_T_dy_val = v_out_T_dy[pix_id];
+            v_T_dxy_val = v_out_T_dxy[pix_id];
             // Recover S from T derivatives: T_dx = -T * S_x => S_x = -T_dx / T
             if (pix_T > 1e-8f) {
                 float inv_T = 1.f / pix_T;
@@ -357,13 +382,7 @@ __global__ void rasterize_backward_kernel_unified(
             }
         }
     }
-
-    float3 v_dx, v_dy, v_dxy;
-    if constexpr (WITH_UPSCALE_GRADS) {
-        v_dx = v_output_dx[pix_id];
-        v_dy = v_output_dy[pix_id];
-        v_dxy = v_output_dxy[pix_id];
-    }
+    const float v_T_pix_T = v_T_val * pix_T;
 
     const int tr = block.thread_rank();
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
@@ -380,8 +399,18 @@ __global__ void rasterize_backward_kernel_unified(
             id_batch[tr] = g_id;
             xy_batch[tr] = xys[g_id];
             conic_batch[tr] = conics[g_id];
-            rgbs_batch[tr] = rgbs[g_id];
-            opacity_batch[tr] = opacities ? opacities[g_id] : 1.0f;
+            float3 c = rgbs[g_id];
+            float o = opacities ? opacities[g_id] : 1.0f;
+            if (extras & EXTRAS_RAW_RGBA) {
+                c.x = 1.f / (1.f + __expf(-c.x));
+                c.y = 1.f / (1.f + __expf(-c.y));
+                c.z = 1.f / (1.f + __expf(-c.z));
+                if (opacities) {
+                    o = 1.f / (1.f + __expf(-o));
+                }
+            }
+            rgbs_batch[tr] = c;
+            opacity_batch[tr] = o;
         }
         block.sync();
 
@@ -452,18 +481,25 @@ __global__ void rasterize_backward_kernel_unified(
 
                     v_rgb_local += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
 
-                    const float one_minus_alpha = 1.f - alpha;
-                    const float T_over_oma = pix_T / one_minus_alpha;
+                    float v_alpha_x = dot(v_dx, c);
+                    float v_alpha_y = dot(v_dy, c);
+                    float v_alpha_xy = dot(v_dxy, c);
 
-                    const float v_alpha_x = dot(v_dx, c) - v_T_dx_val * T_over_oma;
-                    const float v_alpha_y = dot(v_dy, c) - v_T_dy_val * T_over_oma;
-                    const float v_alpha_xy = dot(v_dxy, c) - v_T_dxy_val * T_over_oma;
+                    if constexpr (WITH_T) {
+                        const float oma_inv = __frcp_rn(1.f - alpha);
+                        const float T_over_oma = pix_T * oma_inv;
+                        const float vTdx_Toma = v_T_dx_val * T_over_oma;
+                        const float vTdy_Toma = v_T_dy_val * T_over_oma;
+                        const float vTdxy_Toma = v_T_dxy_val * T_over_oma;
+                        v_alpha_x -= vTdx_Toma;
+                        v_alpha_y -= vTdy_Toma;
+                        v_alpha_xy -= vTdxy_Toma;
 
-                    // ∂T_dx/∂α = T/(1-α) * (S_x - α_x/(1-α)), same for y, xy
-                    const float oma_inv = 1.f / one_minus_alpha;
-                    v_alpha += v_T_dx_val * T_over_oma * (S_x - g_x * oma_inv);
-                    v_alpha += v_T_dy_val * T_over_oma * (S_y - g_y * oma_inv);
-                    v_alpha += v_T_dxy_val * T_over_oma * (S_xy - (g_x * g_y - c_b) * oma_inv);
+                        // ∂T_dx/∂α = T/(1-α) * (S_x - α_x/(1-α)), same for y, xy
+                        v_alpha += vTdx_Toma * (S_x - g_x * oma_inv);
+                        v_alpha += vTdy_Toma * (S_y - g_y * oma_inv);
+                        v_alpha += vTdxy_Toma * (S_xy - (g_x * g_y - c_b) * oma_inv);
+                    }
 
                     // Position gradients from α derivatives (∂α_x/∂μ, ∂α_y/∂μ, ∂α_xy/∂μ)
                     // Note: no minus sign here unlike ∂α/∂μ = -α*g
@@ -488,6 +524,16 @@ __global__ void rasterize_backward_kernel_unified(
             warpSum(v_opacity_local, warp);
             if (warp.thread_rank() == 0) {
                 int32_t g = id_batch[t];
+                if (extras & EXTRAS_RAW_RGBA) {
+                    float3 c = rgbs_batch[t];
+                    v_rgb_local.x *= c.x * (1.f - c.x);
+                    v_rgb_local.y *= c.y * (1.f - c.y);
+                    v_rgb_local.z *= c.z * (1.f - c.z);
+                    if (v_opacity) {
+                        float o = opacity_batch[t];
+                        v_opacity_local *= o * (1.f - o);
+                    }
+                }
                 float* v_rgb_ptr = (float*)(v_rgb);
                 atomicAdd(v_rgb_ptr + 3*g + 0, v_rgb_local.x);
                 atomicAdd(v_rgb_ptr + 3*g + 1, v_rgb_local.y);
@@ -516,20 +562,20 @@ __global__ void rasterize_backward_kernel_unified(
     }
 }
 
-template __global__ void rasterize_backward_kernel_unified<false>(
-    const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, const int32_t* __restrict__, const int32_t* __restrict__, const float2* __restrict__,
-    const float3* __restrict__, const float3* __restrict__, const float* __restrict__, const int* __restrict__,
-    const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__,
-    const float3* __restrict__, const float* __restrict__,
-    const float3* __restrict__, const float3* __restrict__, const float3* __restrict__,
-    const float* __restrict__, const float* __restrict__, const float* __restrict__,
+#define INSTANTIATE_RASTERIZE_BWD(WITH_T, WITH_UPSCALE) \
+template __global__ void rasterize_backward_kernel_unified<WITH_T, WITH_UPSCALE>( \
+    const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, \
+    const unsigned, \
+    const int32_t* __restrict__, const int32_t* __restrict__, \
+    const float2* __restrict__, const float3* __restrict__, const float3* __restrict__, const float* __restrict__, \
+    const int* __restrict__, \
+    const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__, \
+    const float* __restrict__, \
+    const float3* __restrict__, const float3* __restrict__, const float3* __restrict__, const float3* __restrict__, \
+    const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__, \
     float2* __restrict__, float2* __restrict__, float3* __restrict__, float3* __restrict__, float* __restrict__);
-
-template __global__ void rasterize_backward_kernel_unified<true>(
-    const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, const int32_t* __restrict__, const int32_t* __restrict__, const float2* __restrict__,
-    const float3* __restrict__, const float3* __restrict__, const float* __restrict__, const int* __restrict__,
-    const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__,
-    const float3* __restrict__, const float* __restrict__,
-    const float3* __restrict__, const float3* __restrict__, const float3* __restrict__,
-    const float* __restrict__, const float* __restrict__, const float* __restrict__,
-    float2* __restrict__, float2* __restrict__, float3* __restrict__, float3* __restrict__, float* __restrict__);
+INSTANTIATE_RASTERIZE_BWD(false, false)
+INSTANTIATE_RASTERIZE_BWD(true, false)
+INSTANTIATE_RASTERIZE_BWD(false, true)
+INSTANTIATE_RASTERIZE_BWD(true, true)
+#undef INSTANTIATE_RASTERIZE_BWD

@@ -26,7 +26,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     const float* __restrict__ opacities,
     const dim3 tile_bounds,
     const unsigned block_width,
-    bool for_downscale,
+    unsigned extras,
     float2* __restrict__ xys,
     float2* __restrict__ extents,
     float3* __restrict__ conics,
@@ -76,7 +76,7 @@ __global__ void fused_map_and_scatter_kernel(
 );
 
 // compute output color image from binned and sorted gaussians
-template<bool WITH_UPSCALE_GRADS>
+template<bool WITH_T, bool WITH_UPSCALE_GRADS>
 __global__ void rasterize_forward_unified(
     const uint32_t num_images,
     const uint32_t num_tiles_per_image,
@@ -84,6 +84,7 @@ __global__ void rasterize_forward_unified(
     const uint32_t n_isects,
     const dim3 tile_bounds,
     const dim3 img_size,
+    const unsigned extras,
     const int32_t* __restrict__ gaussian_ids_grouped,
     const int32_t* __restrict__ tile_offsets,
     const float2* __restrict__ xys,
@@ -92,14 +93,14 @@ __global__ void rasterize_forward_unified(
     const float* __restrict__ opacities,  // optional, can be nullptr
     int* __restrict__ final_index,
     float3* __restrict__ out_img,
-    float* __restrict__ out_T,  // optional, nullptr if opacities is nullptr
     float3* __restrict__ out_img_dx,
     float3* __restrict__ out_img_dy,
     float3* __restrict__ out_img_dxy,
-    float* __restrict__ out_T_dx,   // nullptr if opacities is nullptr
-    float* __restrict__ out_T_dy,   // nullptr if opacities is nullptr
-    float* __restrict__ out_T_dxy,  // nullptr if opacities is nullptr
-    float* __restrict__ out_S_xy_cross  // nullptr if opacities is nullptr, needed for backward
+    float* __restrict__ out_T,
+    float* __restrict__ out_T_dx,
+    float* __restrict__ out_T_dy,
+    float* __restrict__ out_T_dxy,
+    float* __restrict__ out_S_xy_cross
 );
 
 __global__ void rasterize_forward_downscale_blend(

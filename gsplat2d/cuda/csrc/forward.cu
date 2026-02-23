@@ -59,7 +59,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     const float* __restrict__ opacities,
     const dim3 tile_bounds,
     const unsigned block_width,
-    bool for_downscale,
+    unsigned extras,
     float2* __restrict__ xys,
     float2* __restrict__ extent_out,
     float3* __restrict__ conics,
@@ -74,9 +74,11 @@ __global__ void project_gaussians_forward_kernel_cholesky(
 
     // cholesky -> cov2d conversion
     float3 chol = cholesky[idx];
-    float l11 = chol.x;
+    const bool raw_cholesky = extras & EXTRAS_RAW_CHOLESKY;
+    const bool for_downscale = extras & EXTRAS_FOR_DOWNSCALE;
+    float l11 = raw_cholesky ? log1pf(__expf(chol.x)) : chol.x;
     float l21 = chol.y;
-    float l22 = chol.z;
+    float l22 = raw_cholesky ? log1pf(__expf(chol.z)) : chol.z;
     float3 cov2d_f = {
         l11 * l11,           // a = l11^2
         l11 * l21,           // b = l11 * l21
@@ -86,6 +88,9 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     float3 conic;
     float2 extent;
     float opacity = opacities ? opacities[idx] : 1.0f;
+    if ((extras & EXTRAS_RAW_RGBA) && opacities) {
+        opacity = 1.f / (1.f + __expf(-opacity));
+    }
     bool ok = compute_cov2d_bounds(cov2d_f, opacity, conic, extent, for_downscale);
     if (!ok)
         return;
@@ -256,7 +261,7 @@ __global__ void compute_tile_bins_kernel(
     tile_bins[idx] = {start, start + count};
 }
 
-template<bool WITH_UPSCALE_GRADS>
+template<bool WITH_T, bool WITH_UPSCALE_GRADS>
 __global__ void rasterize_forward_unified(
     const uint32_t num_images,
     const uint32_t num_tiles_per_image,
@@ -264,6 +269,7 @@ __global__ void rasterize_forward_unified(
     const uint32_t n_isects,
     const dim3 tile_bounds,
     const dim3 img_size,
+    const unsigned extras,
     const int32_t* __restrict__ gaussian_ids_grouped,
     const int32_t* __restrict__ tile_offsets,
     const float2* __restrict__ xys,
@@ -272,10 +278,10 @@ __global__ void rasterize_forward_unified(
     const float* __restrict__ opacities,
     int* __restrict__ final_index,
     float3* __restrict__ out_img,
-    float* __restrict__ out_T,
     float3* __restrict__ out_img_dx,
     float3* __restrict__ out_img_dy,
     float3* __restrict__ out_img_dxy,
+    float* __restrict__ out_T,
     float* __restrict__ out_T_dx,
     float* __restrict__ out_T_dy,
     float* __restrict__ out_T_dxy,
@@ -293,15 +299,21 @@ __global__ void rasterize_forward_unified(
     const uint32_t pixels_per_image = img_size.x * img_size.y;
     tile_offsets += image_id * num_tiles_per_image;
     out_img += image_id * pixels_per_image;
-    if (out_T) out_T += image_id * pixels_per_image;
     final_index += image_id * pixels_per_image;
-    if (out_img_dx) out_img_dx += image_id * pixels_per_image;
-    if (out_img_dy) out_img_dy += image_id * pixels_per_image;
-    if (out_img_dxy) out_img_dxy += image_id * pixels_per_image;
-    if (out_T_dx) out_T_dx += image_id * pixels_per_image;
-    if (out_T_dy) out_T_dy += image_id * pixels_per_image;
-    if (out_T_dxy) out_T_dxy += image_id * pixels_per_image;
-    if (out_S_xy_cross) out_S_xy_cross += image_id * pixels_per_image;
+    if constexpr (WITH_T) {
+        out_T += image_id * pixels_per_image;
+    }
+    if constexpr (WITH_UPSCALE_GRADS) {
+        out_img_dx += image_id * pixels_per_image;
+        out_img_dy += image_id * pixels_per_image;
+        out_img_dxy += image_id * pixels_per_image;
+        if constexpr (WITH_T) {
+            out_T_dx += image_id * pixels_per_image;
+            out_T_dy += image_id * pixels_per_image;
+            out_T_dxy += image_id * pixels_per_image;
+            out_S_xy_cross += image_id * pixels_per_image;
+        }
+    }
 
     float px = (float)j + 0.5;
     float py = (float)i + 0.5;
@@ -324,6 +336,7 @@ __global__ void rasterize_forward_unified(
     __shared__ float2 xy_batch[MAX_BLOCK_SIZE];
     __shared__ float3 conic_batch[MAX_BLOCK_SIZE];
     __shared__ float opacity_batch[MAX_BLOCK_SIZE];
+    __shared__ float3 colors_batch[MAX_BLOCK_SIZE];
 
     int cur_idx = 0;
     int tr = block.thread_rank();
@@ -349,7 +362,18 @@ __global__ void rasterize_forward_unified(
             id_batch[tr] = g_id;
             xy_batch[tr] = xys[g_id];
             conic_batch[tr] = conics[g_id];
-            opacity_batch[tr] = opacities ? opacities[g_id] : 1.0f;
+            float o = opacities ? opacities[g_id] : 1.0f;
+            float3 c = colors[g_id];
+            if (extras & EXTRAS_RAW_RGBA) {
+                if (opacities) {
+                    o = 1.f / (1.f + __expf(-o));
+                }
+                c.x = 1.f / (1.f + __expf(-c.x));
+                c.y = 1.f / (1.f + __expf(-c.y));
+                c.z = 1.f / (1.f + __expf(-c.z));
+            }
+            opacity_batch[tr] = o;
+            colors_batch[tr] = c;
         }
 
         // wait for other threads to collect the gaussians in batch
@@ -371,11 +395,9 @@ __global__ void rasterize_forward_unified(
                 continue;
             }
 
-            int32_t g = id_batch[t];
-            const float3 c = colors[g];
+            const float3 c = colors_batch[t];
             pix_out += c * alpha;
-            if (out_T)
-                pix_T *= (1.f - alpha);
+            pix_T *= (1.f - alpha);
 
             if constexpr (WITH_UPSCALE_GRADS) {
                 // g_x, g_y = gradient of sigma w.r.t. d (not pixel!)
@@ -427,7 +449,7 @@ __global__ void rasterize_forward_unified(
                 //
                 // Without upscaled alpha loss, v_T_dxy = 0 and S_xy_cross
                 // has no effect on gradients.
-                if (out_T_dx) {
+                if constexpr (WITH_T) {
                     float one_minus_alpha = 1.f - alpha;
                     pix_S_x += d_alpha_dx / one_minus_alpha;
                     pix_S_y += d_alpha_dy / one_minus_alpha;
@@ -443,35 +465,41 @@ __global__ void rasterize_forward_unified(
     if (inside) {
         final_index[pix_id] = cur_idx;
         out_img[pix_id] = pix_out;
-        if (out_T)
+        if constexpr (WITH_T) {
             out_T[pix_id] = pix_T;
+        }
         if constexpr (WITH_UPSCALE_GRADS) {
             out_img_dx[pix_id] = pix_dx;
             out_img_dy[pix_id] = pix_dy;
             out_img_dxy[pix_id] = pix_dxy;
-            if (out_T_dx) {
-                out_T_dx[pix_id] = -pix_T * pix_S_x;
-                out_T_dy[pix_id] = -pix_T * pix_S_y;
-                out_T_dxy[pix_id] = pix_T * (pix_S_x * pix_S_y - pix_S_xy - pix_S_xy_cross);
+            if constexpr (WITH_T) {
+                float T_dx = -pix_T * pix_S_x;
+                float T_dy = -pix_T * pix_S_y;
+                float T_dxy = pix_T * (pix_S_x * pix_S_y - pix_S_xy - pix_S_xy_cross);
+                out_T_dx[pix_id] = T_dx;
+                out_T_dy[pix_id] = T_dy;
+                out_T_dxy[pix_id] = T_dxy;
                 out_S_xy_cross[pix_id] = pix_S_xy_cross;
             }
         }
     }
 }
 
-template __global__ void rasterize_forward_unified<false>(
-    const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, const int32_t* __restrict__, const int32_t* __restrict__,
-    const float2* __restrict__, const float3* __restrict__, const float3* __restrict__,
-    const float* __restrict__, int* __restrict__, float3* __restrict__, float* __restrict__,
-    float3* __restrict__, float3* __restrict__, float3* __restrict__,
-    float* __restrict__, float* __restrict__, float* __restrict__, float* __restrict__);
-
-template __global__ void rasterize_forward_unified<true>(
-    const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, const int32_t* __restrict__, const int32_t* __restrict__,
-    const float2* __restrict__, const float3* __restrict__, const float3* __restrict__,
-    const float* __restrict__, int* __restrict__, float3* __restrict__, float* __restrict__,
-    float3* __restrict__, float3* __restrict__, float3* __restrict__,
-    float* __restrict__, float* __restrict__, float* __restrict__, float* __restrict__);
+#define INSTANTIATE_RASTERIZE_FWD(WITH_T, WITH_UPSCALE) \
+template __global__ void rasterize_forward_unified<WITH_T, WITH_UPSCALE>( \
+    const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, \
+    const unsigned, \
+    const int32_t* __restrict__, const int32_t* __restrict__, \
+    const float2* __restrict__, const float3* __restrict__, const float3* __restrict__, const float* __restrict__, \
+    int* __restrict__, \
+    float3* __restrict__, float3* __restrict__, float3* __restrict__, float3* __restrict__, \
+    float* __restrict__, float* __restrict__, float* __restrict__, float* __restrict__, \
+    float* __restrict__);
+INSTANTIATE_RASTERIZE_FWD(false, false)
+INSTANTIATE_RASTERIZE_FWD(true, false)
+INSTANTIATE_RASTERIZE_FWD(false, true)
+INSTANTIATE_RASTERIZE_FWD(true, true)
+#undef INSTANTIATE_RASTERIZE_FWD
 
 __global__ void rasterize_forward_downscale_blend_alpha(
     const uint32_t num_images,
@@ -528,6 +556,7 @@ __global__ void rasterize_forward_downscale_blend_alpha(
     __shared__ float opacity_batch[MAX_BLOCK_SIZE];
     __shared__ float2 sigma_batch[MAX_BLOCK_SIZE];
     __shared__ float4 nv_batch[MAX_BLOCK_SIZE];
+    __shared__ float3 colors_batch[MAX_BLOCK_SIZE];
 
     int cur_idx = 0;
     int tr = block.thread_rank();
@@ -581,6 +610,7 @@ __global__ void rasterize_forward_downscale_blend_alpha(
             float len2 = rsqrtf(ev2.x * ev2.x + ev2.y * ev2.y);
             if (len2 > 1e12f) { ev2 = {0.f, 1.f}; len2 = 1.f; }
             nv_batch[tr] = {ev1.x * len1, ev1.y * len1, ev2.x * len2, ev2.y * len2};
+            colors_batch[tr] = colors[g_id];
         }
 
         // wait for other threads to collect the gaussians in batch
@@ -602,8 +632,7 @@ __global__ void rasterize_forward_downscale_blend_alpha(
                 continue;
             }
 
-            int32_t g = id_batch[t];
-            const float3 c = colors[g];
+            const float3 c = colors_batch[t];
 
             const float2 sig = sigma_batch[t];
             const float sigma1 = sig.x, sigma2 = sig.y;
@@ -769,6 +798,7 @@ __global__ void rasterize_forward_downscale_blend(
     __shared__ float opacity_batch[MAX_BLOCK_SIZE];
     __shared__ float2 sigma_batch[MAX_BLOCK_SIZE];
     __shared__ float4 nv_batch[MAX_BLOCK_SIZE];
+    __shared__ float3 colors_batch[MAX_BLOCK_SIZE];
 
     int cur_idx = 0;
     int tr = block.thread_rank();
@@ -812,6 +842,7 @@ __global__ void rasterize_forward_downscale_blend(
             float len2 = rsqrtf(ev2.x * ev2.x + ev2.y * ev2.y);
             if (len2 > 1e12f) { ev2 = {0.f, 1.f}; len2 = 1.f; }
             nv_batch[tr] = {ev1.x * len1, ev1.y * len1, ev2.x * len2, ev2.y * len2};
+            colors_batch[tr] = colors[g_id];
         }
 
         block.sync();
@@ -827,8 +858,7 @@ __global__ void rasterize_forward_downscale_blend(
             // if (sigma < 0.f || alpha < 1.f / SNUGBOX_ALPHA_INV) { continue; }
             if (sigma < 0.f) { continue; }
 
-            int32_t g = id_batch[t];
-            const float3 c = colors[g];
+            const float3 c = colors_batch[t];
 
             const float2 sig = sigma_batch[t];
             const float sigma1 = sig.x, sigma2 = sig.y;

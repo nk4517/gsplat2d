@@ -14,20 +14,8 @@ def project_gaussians_cholesky(
     img_width: int,
     block_width: int,
     opacities: Optional[Float[Tensor, "*batch"]] = None,
-    for_downscale: bool = False,
+    extras: int = 0,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Project gaussians directly from cholesky decomposition.
-
-    Args:
-        cholesky: [l11, l21, l22] elements of lower triangular cholesky factor
-        means2d: 2D positions
-        img_height, img_width: image dimensions
-        block_width: tile block width (2-16)
-        for_downscale: use larger snugbox extent for downscale rendering
-
-    Returns:
-        xys, extents, conics, num_tiles_hit
-    """
     assert block_width > 1 and block_width <= 16, "block_width must be between 2 and 16"
     return _ProjectGaussiansCholesky.apply(
         cholesky.contiguous(),
@@ -36,9 +24,8 @@ def project_gaussians_cholesky(
         img_height,
         img_width,
         block_width,
-        for_downscale,
+        extras,
     )
-
 
 class _ProjectGaussiansCholesky(Function):
 
@@ -51,7 +38,7 @@ class _ProjectGaussiansCholesky(Function):
         img_height: int,
         img_width: int,
         block_width: int,
-        for_downscale: bool,
+        extras: int,
     ):
         num_points = cholesky.shape[-2]
         if num_points < 1 or cholesky.shape[-1] != 3:
@@ -70,12 +57,13 @@ class _ProjectGaussiansCholesky(Function):
             img_height,
             img_width,
             block_width,
-            for_downscale,
+            extras,
         )
 
         ctx.img_height = img_height
         ctx.img_width = img_width
         ctx.num_points = num_points
+        ctx.extras = extras
 
         ctx.save_for_backward(
             extents,
@@ -106,6 +94,7 @@ class _ProjectGaussiansCholesky(Function):
             conics,
             v_xys,
             v_conics,
+            ctx.extras,
         )
         return (
             v_cholesky,

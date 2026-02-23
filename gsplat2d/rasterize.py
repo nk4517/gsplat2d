@@ -10,11 +10,14 @@ import gsplat2d.cuda as _C
 
 from .utils import bin_and_group_gaussians_fused
 
-# RasterizeExtras flags (must match config.h)
-RASTERIZE_EXTRAS_NONE = 0
-RASTERIZE_EXTRAS_T = 1 << 0
-RASTERIZE_EXTRAS_UPSCALE_GRADS = 1 << 1
-RASTERIZE_EXTRAS_XY_ABS = 1 << 2
+# Extras flags (must match config.h)
+EXTRAS_NONE = 0
+EXTRAS_RASTERIZE_T = 1 << 0
+EXTRAS_RASTERIZE_UPSCALE_GRADS = 1 << 1
+EXTRAS_RASTERIZE_XY_ABS = 1 << 2
+EXTRAS_RAW_CHOLESKY = 1 << 3
+EXTRAS_FOR_DOWNSCALE = 1 << 4
+EXTRAS_RAW_RGBA = 1 << 5
 
 
 def rasterize_gaussians_downscale_blend(
@@ -115,7 +118,53 @@ def rasterize_gaussians(
     num_images: int = 1,
     image_ids: Optional[Int[Tensor, "*batch"]] = None,
     extras: int = 0,
+) -> Tuple[Tensor, Tensor]:
+    """Returns (out_img, out_T)"""
+
+    assert block_width > 1 and block_width <= 16, "block_width must be between 2 and 16"
+    if colors.dtype == torch.uint8:
+        colors = colors.float() / 255
+
+    if xys.ndimension() != 2 or xys.size(1) != 2:
+        raise ValueError("xys must have dimensions (N, 2)")
+
+    if colors.ndimension() != 2:
+        raise ValueError("colors must have dimensions (N, D)")
+
+    # Force disable upscale grads for this variant
+    extras_no_upscale = extras & ~EXTRAS_RASTERIZE_UPSCALE_GRADS
+    out_img, out_T, _, _, _, _, _, _ = _RasterizeGaussians.apply(
+        xys.contiguous(),
+        extents.contiguous(),
+        conics.contiguous(),
+        num_tiles_hit.contiguous(),
+        colors.contiguous(),
+        opacities.contiguous() if opacities is not None else None,
+        img_height,
+        img_width,
+        block_width,
+        num_images,
+        image_ids,
+        extras_no_upscale,
+    )
+    return out_img, out_T
+
+
+def rasterize_gaussians_full(
+    xys: Float[Tensor, "*batch 2"],
+    extents: Float[Tensor, "*batch 2"],
+    conics: Float[Tensor, "*batch 3"],
+    num_tiles_hit: Int[Tensor, "*batch 1"],
+    colors: Float[Tensor, "*batch channels"],
+    opacities: Optional[Float[Tensor, "*batch"]],
+    img_height: int,
+    img_width: int,
+    block_width: int,
+    num_images: int = 1,
+    image_ids: Optional[Int[Tensor, "*batch"]] = None,
+    extras: int = 0,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Returns (out_img, out_T, out_img_dx, out_img_dy, out_img_dxy, out_T_dx, out_T_dy, out_T_dxy)"""
     
     assert block_width > 1 and block_width <= 16, "block_width must be between 2 and 16"
     if colors.dtype == torch.uint8:
@@ -185,35 +234,30 @@ class _RasterizeGaussians(Function):
         )
 
         have_OPA = opacities is not None and opacities.numel() > 0
-        have_T = bool(extras & RASTERIZE_EXTRAS_T)
+        have_T = bool(extras & EXTRAS_RASTERIZE_T)
+        have_upscale = bool(extras & EXTRAS_RASTERIZE_UPSCALE_GRADS)
 
         if num_intersects < 1:
-            out_img = torch.ones(num_images, img_height, img_width, colors.shape[-1], device=xys.device)
-
-            if have_T:
-                out_T = torch.zeros(num_images, img_height, img_width, 1, device=xys.device)
+            out_img = torch.zeros(num_images, img_height, img_width, 3, device=xys.device)
+            out_T = torch.ones(num_images, img_height, img_width, device=xys.device) if have_T else None
+            if have_upscale:
+                out_img_dx = torch.zeros(num_images, img_height, img_width, 3, device=xys.device)
+                out_img_dy = torch.zeros(num_images, img_height, img_width, 3, device=xys.device)
+                out_img_dxy = torch.zeros(num_images, img_height, img_width, 3, device=xys.device)
+                out_T_dx = torch.zeros(num_images, img_height, img_width, device=xys.device) if have_T else None
+                out_T_dy = torch.zeros(num_images, img_height, img_width, device=xys.device) if have_T else None
+                out_T_dxy = torch.zeros(num_images, img_height, img_width, device=xys.device) if have_T else None
+                out_S_xy_cross = torch.zeros(num_images, img_height, img_width, device=xys.device) if have_T else None
             else:
-                out_T = torch.empty(0, device=xys.device)
-
-            if extras & RASTERIZE_EXTRAS_UPSCALE_GRADS:
-                out_img_dx = torch.zeros(num_images, img_height, img_width, colors.shape[-1], device=xys.device)
-                out_img_dy = torch.zeros(num_images, img_height, img_width, colors.shape[-1], device=xys.device)
-                out_img_dxy = torch.zeros(num_images, img_height, img_width, colors.shape[-1], device=xys.device)
-                if have_T:
-                    out_T_dx = torch.zeros(num_images, img_height, img_width, 1, device=xys.device)
-                    out_T_dy = torch.zeros(num_images, img_height, img_width, 1, device=xys.device)
-                    out_T_dxy = torch.zeros(num_images, img_height, img_width, 1, device=xys.device)
-                    out_S_xy_cross = torch.zeros(num_images, img_height, img_width, 1, device=xys.device)
-            else:
-                out_img_dx = out_img_dy = out_img_dxy = torch.empty(0, device=xys.device)
-                out_T_dx = out_T_dy = out_T_dxy = torch.empty(0, device=xys.device)
-                out_S_xy_cross = torch.empty(0, device=xys.device)
+                out_img_dx = out_img_dy = out_img_dxy = None
+                out_T_dx = out_T_dy = out_T_dxy = out_S_xy_cross = None
             final_idx = torch.zeros(num_images, img_height, img_width, device=xys.device)
         else:
             rasterize_fn = _C.rasterize_forward
-            
-            (out_img, out_T, out_img_dx, out_img_dy, out_img_dxy,
-             out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross, final_idx) = rasterize_fn(
+
+            (out_img, out_img_dx, out_img_dy, out_img_dxy,
+             out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross,
+             final_idx) = rasterize_fn(
                 tile_bounds,
                 block,
                 img_size,
@@ -235,9 +279,6 @@ class _RasterizeGaussians(Function):
         ctx.extras = extras
         ctx.num_images = num_images
 
-        have_T_out = out_T is not None and out_T.numel() > 0
-        have_T_d = out_T_dx is not None and out_T_dx.numel() > 0
-
         ctx.save_for_backward(
             gaussian_ids_grouped,
             tile_offsets,
@@ -246,31 +287,30 @@ class _RasterizeGaussians(Function):
             colors,
             opacities if have_OPA else None,
             final_idx,
-            out_T if have_T_out else None,
-            out_T_dx if have_T_d else None,
-            out_T_dy if have_T_d else None,
-            out_T_dxy if have_T_d else None,
-            out_S_xy_cross if have_T_d else None,
+            out_T if have_T else None,
+            out_T_dx if (have_T and have_upscale) else None,
+            out_T_dy if (have_T and have_upscale) else None,
+            out_T_dxy if (have_T and have_upscale) else None,
+            out_S_xy_cross if (have_T and have_upscale) else None,
         )
 
         if num_images == 1:
             out_img = out_img.squeeze(0)
-            if out_T is not None and out_T.numel() > 0:
+            if have_T:
                 out_T = out_T.squeeze(0)
-            if out_img_dx is not None and out_img_dx.numel() > 0:
+            if have_upscale:
                 out_img_dx = out_img_dx.squeeze(0)
                 out_img_dy = out_img_dy.squeeze(0)
                 out_img_dxy = out_img_dxy.squeeze(0)
-            if out_T_dx is not None and out_T_dx.numel() > 0:
-                out_T_dx = out_T_dx.squeeze(0)
-                out_T_dy = out_T_dy.squeeze(0)
-                out_T_dxy = out_T_dxy.squeeze(0)
+                if have_T:
+                    out_T_dx = out_T_dx.squeeze(0)
+                    out_T_dy = out_T_dy.squeeze(0)
+                    out_T_dxy = out_T_dxy.squeeze(0)
 
         return out_img, out_T, out_img_dx, out_img_dy, out_img_dxy, out_T_dx, out_T_dy, out_T_dxy
 
     @staticmethod
-    def backward(ctx, v_out_img, v_out_T, v_out_img_dx, v_out_img_dy, v_out_img_dxy,
-                 v_out_T_dx, v_out_T_dy, v_out_T_dxy):
+    def backward(ctx, v_out_img, v_out_T, v_out_img_dx, v_out_img_dy, v_out_img_dxy, v_out_T_dx, v_out_T_dy, v_out_T_dxy):
         img_height = ctx.img_height
         img_width = ctx.img_width
         num_intersects = ctx.num_intersects
@@ -319,10 +359,10 @@ class _RasterizeGaussians(Function):
                 out_T_dxy,
                 out_S_xy_cross,
                 v_out_img,
-                v_out_T,
                 v_out_img_dx,
                 v_out_img_dy,
                 v_out_img_dxy,
+                v_out_T,
                 v_out_T_dx,
                 v_out_T_dy,
                 v_out_T_dxy,
