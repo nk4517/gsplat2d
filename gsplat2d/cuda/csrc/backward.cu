@@ -352,6 +352,7 @@ __global__ void rasterize_backward_kernel_unified(
     __shared__ float3 conic_batch[MAX_BLOCK_SIZE];
     __shared__ float3 rgbs_batch[MAX_BLOCK_SIZE];
     __shared__ float opacity_batch[MAX_BLOCK_SIZE];
+    __shared__ float log_alpha_thresh_batch[MAX_BLOCK_SIZE];
 
     const float3 v_out = v_out_img[pix_id];
     float v_T_val = 0.f;
@@ -411,6 +412,7 @@ __global__ void rasterize_backward_kernel_unified(
             }
             rgbs_batch[tr] = c;
             opacity_batch[tr] = o;
+            log_alpha_thresh_batch[tr] = logf(SNUGBOX_ALPHA_INV * o);
         }
         block.sync();
 
@@ -432,10 +434,11 @@ __global__ void rasterize_backward_kernel_unified(
                 float sigma = 0.5f * (conic.x * d.x * d.x +
                                       conic.z * d.y * d.y) +
                               conic.y * d.x * d.y;
-                vis = __expf(-sigma);
-                alpha = min(0.999f, opacity * vis);
-                if (sigma < 0.f || alpha < 1.f / 255.f) {
+                if (sigma < 0.f || sigma > log_alpha_thresh_batch[t]) {
                     valid = 0;
+                } else {
+                    vis = __expf(-sigma);
+                    alpha = min(0.999f, opacity * vis);
                 }
             }
             if (!warp.any(valid)) {

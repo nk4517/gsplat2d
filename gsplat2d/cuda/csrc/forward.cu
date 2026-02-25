@@ -336,6 +336,7 @@ __global__ void rasterize_forward_unified(
     __shared__ float2 xy_batch[MAX_BLOCK_SIZE];
     __shared__ float3 conic_batch[MAX_BLOCK_SIZE];
     __shared__ float opacity_batch[MAX_BLOCK_SIZE];
+    __shared__ float log_alpha_thresh_batch[MAX_BLOCK_SIZE];
     __shared__ float3 colors_batch[MAX_BLOCK_SIZE];
 
     int cur_idx = 0;
@@ -373,6 +374,10 @@ __global__ void rasterize_forward_unified(
                 c.z = 1.f / (1.f + __expf(-c.z));
             }
             opacity_batch[tr] = o;
+            // arXiv:2506.02774 4.2 Preemptive α-Filtering
+            // opacity * exp(-sigma) >= ALPHA_THRESHOLD
+            // -> sigma <= log(opacity / ALPHA_THRESHOLD) = log_alpha_thresh
+            log_alpha_thresh_batch[tr] = logf(SNUGBOX_ALPHA_INV * o);
             colors_batch[tr] = c;
         }
 
@@ -389,11 +394,11 @@ __global__ void rasterize_forward_unified(
             const float sigma = 0.5f * (conic.x * d.x * d.x +
                                         conic.z * d.y * d.y) +
                                 conic.y * d.x * d.y;
-            const float opacity = opacity_batch[t];
-            const float alpha = min(0.999f, opacity * __expf(-sigma));
-            if (sigma < 0.f || alpha < 1.f / SNUGBOX_ALPHA_INV) {
+            if (sigma < 0.f || sigma > log_alpha_thresh_batch[t]) {
                 continue;
             }
+            const float opacity = opacity_batch[t];
+            const float alpha = min(0.999f, opacity * __expf(-sigma));
 
             const float3 c = colors_batch[t];
             pix_out += c * alpha;
