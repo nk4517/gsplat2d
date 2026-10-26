@@ -46,27 +46,74 @@ __forceinline__ __host__ __device__ float3 operator-(float3 a, float3 b) {
 }
 
 // float4 operations
-__forceinline__ __host__ __device__ float4 operator+(float4 a, float4 b) {
+// __forceinline__ __host__ __device__ float4 operator+(float4 a, float4 b) {
+//     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+// }
+__forceinline__ __host__ __device__ float4 operator+(const float4 a, const float4 b) {
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
-__forceinline__ __host__ __device__ void operator+=(float4 &a, float4 b) {
+__forceinline__ __host__ __device__ float4 operator+(const float4 a, const float b) {
+    return make_float4(a.x + b, a.y + b, a.z + b, a.w + b);
+}
+__forceinline__ __host__ __device__ float4 operator+(const float b, const float4 a) {
+    return make_float4(a.x + b, a.y + b, a.z + b, a.w + b);
+}
+// __forceinline__ __host__ __device__ void operator+=(float4 &a, float4 b) {
+//     a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+// }
+__forceinline__ __host__ __device__ void operator+=(float4 &a, const float4 b) {
     a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
 }
-__forceinline__ __host__ __device__ float4 operator*(float4 a, float b) {
+// __forceinline__ __host__ __device__ float4 operator*(float4 a, float b) {
+//     return make_float4(a.x * b, a.y * b, a.z * b, a.w * b);
+// }
+__forceinline__ __host__ __device__ float4 operator*(const float4 a, const float b) {
     return make_float4(a.x * b, a.y * b, a.z * b, a.w * b);
 }
-__forceinline__ __host__ __device__ float4 operator*(float b, float4 a) {
+__forceinline__ __host__ __device__ float4 operator*(const float b, const float4 a) {
     return make_float4(b * a.x, b * a.y, b * a.z, b * a.w);
 }
-__forceinline__ __host__ __device__ void operator*=(float4 &a, float b) {
+__forceinline__ __host__ __device__ float4 operator*(const float4 a, const float4 b) {
+    return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+  }
+// __forceinline__ __host__ __device__ float4 operator*(const float b, float4 a) {
+//     return make_float4(b * a.x, b * a.y, b * a.z, b * a.w);
+// }
+// __forceinline__ __host__ __device__ void operator*=(float4 &a, float b) {
+//     a.x *= b; a.y *= b; a.z *= b; a.w *= b;
+// }
+__forceinline__ __host__ __device__ void operator*=(float4 &a, const float b) {
     a.x *= b; a.y *= b; a.z *= b; a.w *= b;
 }
-__forceinline__ __host__ __device__ float dot(float4 a, float4 b) {
+__forceinline__ __host__ __device__ float dot(const float4 a, const float4 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
-__forceinline__ __host__ __device__ float4 operator-(float4 a, float4 b) {
+__forceinline__ __host__ __device__ float4 operator-(const float4 a, const float4 b) {
     return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
 }
+
+__forceinline__ __host__ __device__ float4 operator/(const float4 a, const float4 b) {
+    return make_float4(a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w);
+  }
+  __forceinline__ __host__ __device__ void operator/=(float4 &a, const float4 b) {
+    a.x /= b.x;
+    a.y /= b.y;
+    a.z /= b.z;
+    a.w /= b.w;
+  }
+  __forceinline__ __host__ __device__  float4 operator/(const float4 a, const float b) {
+    return make_float4(a.x / b, a.y / b, a.z / b, a.w / b);
+  }
+  __forceinline__ __host__ __device__ void operator/=(float4 &a, const float b) {
+    a.x /= b;
+    a.y /= b;
+    a.z /= b;
+    a.w /= b;
+  }
+  __forceinline__ __host__ __device__ float4 operator/(const float b, const float4 a) {
+    return make_float4(b / a.x, b / a.y, b / a.z, b / a.w);
+  }
+
 
 struct float5 {
     float data[5];
