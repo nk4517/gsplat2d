@@ -804,12 +804,203 @@ __global__ void rasterize_backward_kernel_unified(
                     v_xy, v_xy_abs, v_conic, v_rgb, v_opacity
                 );
             }
+        }
+    }
+}
 
+// Per-splat variant of rasterize_backward_kernel_unified: same launch layout and arguments
+// (final_index is not used: the alpha test alone selects the contributing pairs).
+//   phase 1: thread = pixel of the tile, stores its cotangents in shared memory;
+//   phase 2: thread = splat of the tile, sums the contributions of the tile pixels inside the
+//            splat footprint in registers, one set of atomics per (splat, tile).
+// Relies on the unsorted weighted sum: a (splat, pixel) contribution depends only on the splat
+// and on the per-pixel constants, not on the other splats of the pixel.
+template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
+__global__ void rasterize_backward_per_splat_kernel(
+    const uint32_t num_images,
+    const uint32_t num_tiles_per_image,
+    const uint32_t tile_size,
+    const uint32_t n_isects,
+    const dim3 tile_bounds,
+    const dim3 img_size,
+    const unsigned extras,
+    const float norm_eps,
+    const int32_t* __restrict__ gaussian_ids_grouped,
+    const int32_t* __restrict__ tile_offsets,
+    const float2* __restrict__ xys,
+    const float3* __restrict__ conics,
+    const float3* __restrict__ rgbs,
+    const float* __restrict__ opacities,
+    const int* __restrict__ final_index,
+    const float* __restrict__ out_T,
+    const float* __restrict__ out_T_dx,
+    const float* __restrict__ out_T_dy,
+    const float* __restrict__ out_T_dxy,
+    const float* __restrict__ out_S_xy_cross,
+    const float3* __restrict__ out_img,
+    const float3* __restrict__ out_img_dx,
+    const float3* __restrict__ out_img_dy,
+    const float3* __restrict__ out_img_dxy,
+    const float4* __restrict__ out_weights,
+    const float3* __restrict__ v_out_img,
+    const float3* __restrict__ v_out_img_dx,
+    const float3* __restrict__ v_out_img_dy,
+    const float3* __restrict__ v_out_img_dxy,
+    const float* __restrict__ v_out_T,
+    const float* __restrict__ v_out_T_dx,
+    const float* __restrict__ v_out_T_dy,
+    const float* __restrict__ v_out_T_dxy,
+    float2* __restrict__ v_xy,
+    float2* __restrict__ v_xy_abs,
+    float3* __restrict__ v_conic,
+    float3* __restrict__ v_rgb,
+    float* __restrict__ v_opacity
+) {
+    auto block = cg::this_thread_block();
+    const uint32_t image_id = block.group_index().x;
+    const int32_t tile_id = block.group_index().y * tile_bounds.x + block.group_index().z;
+    const int tile_px = tile_size;
+    // tile pixels inside the image: [tile_x0, tile_x1) x [tile_y0, tile_y1)
+    const int tile_y0 = block.group_index().y * tile_px;
+    const int tile_x0 = block.group_index().z * tile_px;
+    const int tile_y1 = min(tile_y0 + tile_px, (int)img_size.y);
+    const int tile_x1 = min(tile_x0 + tile_px, (int)img_size.x);
 
+    // which gaussians to look through in this tile (prefix sum format)
+    tile_offsets += image_id * num_tiles_per_image;
+    const int32_t range_start = tile_offsets[tile_id];
+    const bool is_last_tile = (image_id == num_images - 1) && (tile_id == (int32_t)num_tiles_per_image - 1);
+    const int32_t range_end = is_last_tile ? n_isects : tile_offsets[tile_id + 1];
+    if (range_start >= range_end) {
+        return;
+    }
 
+    // pixel cotangents of the tile, slot = row_in_tile * tile_size + col_in_tile;
+    // only the groups of this instantiation take space
+    __shared__ float3 pix_v_out[MAX_BLOCK_SIZE];
+    __shared__ PixelUpscaleCotangents pix_up[WITH_UPSCALE_GRADS ? MAX_BLOCK_SIZE : 1];
+    __shared__ PixelTCotangents pix_tm[WITH_T ? MAX_BLOCK_SIZE : 1];
+    __shared__ PixelNormCotangents pix_norm[WITH_NORM ? MAX_BLOCK_SIZE : 1];
 
-                }
+    // phase 1: thread = pixel
+    {
+        const int i = tile_y0 + (int)block.thread_index().y;
+        const int j = tile_x0 + (int)block.thread_index().x;
+        if (i < tile_y1 && j < tile_x1) {
+            // buffers are not offset per image: the pixel index is global
+            const uint32_t pix_id = image_id * (img_size.x * img_size.y) + i * img_size.x + j;
+            const PixelCotangents pix = load_pixel_cotangents<WITH_T, WITH_UPSCALE_GRADS, WITH_NORM>(
+                pix_id, norm_eps,
+                out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross,
+                out_img, out_img_dx, out_img_dy, out_img_dxy, out_weights,
+                v_out_img, v_out_img_dx, v_out_img_dy, v_out_img_dxy,
+                v_out_T, v_out_T_dx, v_out_T_dy, v_out_T_dxy
+            );
+            const int slot = (i - tile_y0) * tile_px + (j - tile_x0);
+            pix_v_out[slot] = pix.v_out;
+            if constexpr (WITH_UPSCALE_GRADS) {
+                pix_up[slot] = pix.up;
             }
+            if constexpr (WITH_T) {
+                pix_tm[slot] = pix.tm;
+            }
+            if constexpr (WITH_NORM) {
+                pix_norm[slot] = pix.norm;
+            }
+        }
+    }
+    block.sync();
+
+    // phase 2: thread = splat
+    const int tr = block.thread_rank();
+    const int block_size = block.size();
+    const bool need_rgb = v_rgb != nullptr;
+    const bool need_xy = v_xy || v_xy_abs;
+    const bool need_opacity = v_opacity != nullptr;
+    // px added on each side of the analytic footprint bounds
+    constexpr float kFootprintMargin = 1.f;
+
+    for (int idx = range_start + tr; idx < range_end; idx += block_size) {
+        const int32_t g_id = gaussian_ids_grouped[idx];
+        const SplatParams splat = load_splat_params(g_id, extras, xys, conics, rgbs, opacities);
+        // sigma >= 0 > log_alpha_thresh: no pixel passes the alpha test
+        if (splat.log_alpha_thresh < 0.f) {
+            continue;
+        }
+
+        // Conservative bounds of the footprint {sigma <= L}, L = log_alpha_thresh, inside the tile.
+        // The footprint is the ellipse a d_x^2 + 2 b d_x d_y + c d_y^2 <= 2 L, d = mu - p:
+        //   rows:            |d_y| <= sqrt(2 L a / det)
+        //   pixels of a row: |p_x - (mu_x + b d_y / a)| <= sqrt(2 L a - det d_y^2) / a
+        // The bounds only limit the loops: splat_alpha_at_pixel repeats the exact test of the
+        // forward pass. Conics that do not describe an ellipse fall back to the whole tile.
+        const float c_a = splat.conic.x, c_b = splat.conic.y, c_c = splat.conic.z;
+        // det by Kahan's fma scheme: plain a * c - b * b cancels for elongated rotated splats
+        const float c_bb = c_b * c_b;
+        const float det = fmaf(c_a, c_c, -c_bb) + fmaf(-c_b, c_b, c_bb);
+        const float two_L_a = 2.f * splat.log_alpha_thresh * c_a;
+        const bool is_ellipse = c_a > 0.f && det > 0.f && two_L_a >= 0.f;
+
+        // fmaxf / fminf order: NaN and inf bounds resolve to the tile bounds
+        int y_first = tile_y0, y_last = tile_y1 - 1;
+        if (is_ellipse) {
+            const float half_h = sqrtf(two_L_a / det) + kFootprintMargin;
+            y_first = (int)ceilf(fminf(fmaxf(splat.xy.y - half_h - 0.5f, (float)tile_y0), (float)tile_y1));
+            y_last = (int)floorf(fmaxf(fminf(splat.xy.y + half_h - 0.5f, (float)(tile_y1 - 1)), (float)(tile_y0 - 1)));
+        }
+
+        SplatGrads acc = {};
+        float2 acc_xy_abs = {0.f, 0.f};
+        bool any_valid = false;
+        for (int i = y_first; i <= y_last; ++i) {
+            const float py = (float)i + 0.5f;
+            int x_first = tile_x0, x_last = tile_x1 - 1;
+            if (is_ellipse) {
+                const float d_y = splat.xy.y - py;
+                const float half_w = sqrtf(fmaxf(two_L_a - det * d_y * d_y, 0.f)) / c_a + kFootprintMargin;
+                const float x_mid = splat.xy.x + c_b * d_y / c_a;
+                x_first = (int)ceilf(fminf(fmaxf(x_mid - half_w - 0.5f, (float)tile_x0), (float)tile_x1));
+                x_last = (int)floorf(fmaxf(fminf(x_mid + half_w - 0.5f, (float)(tile_x1 - 1)), (float)(tile_x0 - 1)));
+            }
+            const int row_slot = (i - tile_y0) * tile_px - tile_x0;
+            for (int j = x_first; j <= x_last; ++j) {
+                float2 d;
+                float vis, alpha;
+                if (!splat_alpha_at_pixel((float)j + 0.5f, py, splat, d, vis, alpha)) {
+                    continue;
+                }
+                // pixel cotangents are read only for the pairs that pass the alpha test
+                const int slot = row_slot + j;
+                PixelCotangents pix = {};
+                pix.v_out = pix_v_out[slot];
+                if constexpr (WITH_UPSCALE_GRADS) {
+                    pix.up = pix_up[slot];
+                }
+                if constexpr (WITH_T) {
+                    pix.tm = pix_tm[slot];
+                }
+                if constexpr (WITH_NORM) {
+                    pix.norm = pix_norm[slot];
+                }
+                const SplatGrads grads = splat_pixel_vjp<WITH_T, WITH_UPSCALE_GRADS, WITH_NORM>(
+                    splat, d, vis, alpha, pix, need_rgb, need_xy, need_opacity
+                );
+                acc.v_rgb += grads.v_rgb;
+                acc.v_conic += grads.v_conic;
+                acc.v_xy += grads.v_xy;
+                acc.v_opacity += grads.v_opacity;
+                // v_xy_abs: sum of absolute per-pixel contributions
+                acc_xy_abs.x += fabsf(grads.v_xy.x);
+                acc_xy_abs.y += fabsf(grads.v_xy.y);
+                any_valid = true;
+            }
+        }
+
+        if (any_valid) {
+            atomic_add_splat_grads(
+                g_id, splat, acc, acc_xy_abs, extras,
+                v_xy, v_xy_abs, v_conic, v_rgb, v_opacity
+            );
         }
     }
 }
