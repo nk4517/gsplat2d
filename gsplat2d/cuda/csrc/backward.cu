@@ -662,7 +662,7 @@ struct PixelTCotangents {
     float pix_T;
     float v_T_pix_T;                // v_T * T
     float v_T_dx, v_T_dy, v_T_dxy;  // WITH_UPSCALE_GRADS
-    float S_x, S_y, S_xy;           // WITH_UPSCALE_GRADS: recovered from T derivatives
+    float S_x, S_y, Q;              // WITH_UPSCALE_GRADS: S_x = -T_dx / T, S_y = -T_dy / T, Q = T_dxy / T
 };
 
 struct PixelNormCotangents {
@@ -721,7 +721,7 @@ __forceinline__ __device__ PixelCotangents load_pixel_cotangents(
     float3 v_out = v_out_img[pix_id];
     float v_T_val = 0.f;
     float v_T_dx_val = 0.f, v_T_dy_val = 0.f, v_T_dxy_val = 0.f;
-    float S_x = 0.f, S_y = 0.f, S_xy = 0.f;
+    float S_x = 0.f, S_y = 0.f, Q = 0.f;
     float3 v_dx = {0.f, 0.f, 0.f}, v_dy = {0.f, 0.f, 0.f}, v_dxy = {0.f, 0.f, 0.f};
     float pix_T = 1.f;
     if constexpr (WITH_UPSCALE_GRADS) {
@@ -741,9 +741,8 @@ __forceinline__ __device__ PixelCotangents load_pixel_cotangents(
                 float inv_T = 1.f / pix_T;
                 S_x = -out_T_dx[pix_id] * inv_T;
                 S_y = -out_T_dy[pix_id] * inv_T;
-                // T_dxy = T * (S_x * S_y - S_xy - S_xy_cross)
-                // => S_xy = S_x * S_y - S_xy_cross - T_dxy / T
-                S_xy = S_x * S_y - out_S_xy_cross[pix_id] - out_T_dxy[pix_id] * inv_T;
+                // T_dxy = T * (S_x * S_y - S_xy - S_xy_cross) = T * Q
+                Q = out_T_dxy[pix_id] * inv_T;
             }
         }
     }
@@ -786,7 +785,7 @@ __forceinline__ __device__ PixelCotangents load_pixel_cotangents(
     return {
         v_out,
         {v_dx, v_dy, v_dxy},
-        {pix_T, v_T_pix_T, v_T_dx_val, v_T_dy_val, v_T_dxy_val, S_x, S_y, S_xy},
+        {pix_T, v_T_pix_T, v_T_dx_val, v_T_dy_val, v_T_dxy_val, S_x, S_y, Q},
         {v_W, v_W_dx, v_W_dy, v_W_dxy}
     };
 }
@@ -870,8 +869,62 @@ __forceinline__ __device__ SplatGrads splat_pixel_vjp(
     const float g_x = c_a * dx + c_b * dy;
     const float g_y = c_b * dx + c_c * dy;
 
+    // Cotangents of the pixel derivatives of α. v_alpha is completed here as well:
+    // T_dx, T_dy, T_dxy depend on α itself, not only on α_x, α_y, α_xy.
+    float v_alpha_x = 0.f, v_alpha_y = 0.f, v_alpha_xy = 0.f;
+    if constexpr (WITH_UPSCALE_GRADS) {
+        const float3 v_dx = pix.up.v_dx, v_dy = pix.up.v_dy, v_dxy = pix.up.v_dxy;
+        // α_x = α * g_x, α_y = α * g_y (since ∂d/∂p = -1)
+        const float alpha_x = alpha * g_x;
+        const float alpha_y = alpha * g_y;
+        // α_xy = α * (g_x * g_y - b)
+        const float alpha_xy = alpha * (g_x * g_y - c_b);
+
+        if (need_rgb) {
+            grads.v_rgb += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
+        }
+
+        v_alpha_x = dot(v_dx, c);
+        v_alpha_y = dot(v_dy, c);
+        v_alpha_xy = dot(v_dxy, c);
+        if constexpr (WITH_NORM) {
+            v_alpha_x += pix.norm.v_W_dx;
+            v_alpha_y += pix.norm.v_W_dy;
+            v_alpha_xy += pix.norm.v_W_dxy;
+        }
+
+        if constexpr (WITH_T) {
+            const float oma_inv = __frcp_rn(1.f - alpha);
+            const float T_over_oma = pix.tm.pix_T * oma_inv;
+            const float vTdx_Toma = pix.tm.v_T_dx * T_over_oma;
+            const float vTdy_Toma = pix.tm.v_T_dy * T_over_oma;
+            const float vTdxy_Toma = pix.tm.v_T_dxy * T_over_oma;
+            // r_* = α_* / (1-α): terms of S_x, S_y, S_xy of this gaussian
+            const float r_x = alpha_x * oma_inv;
+            const float r_y = alpha_y * oma_inv;
+            const float r_xy = alpha_xy * oma_inv;
+
+            // T_dx = -T * S_x, T_dxy = T * (S_x * S_y - S_xy - S_xy_cross):
+            // ∂T_dx/∂α_x = -T/(1-α),  ∂T_dxy/∂α_xy = -T/(1-α)
+            // ∂T_dxy/∂α_x = T/(1-α) * (S_y - r_y),  ∂T_dxy/∂α_y = T/(1-α) * (S_x - r_x)
+            v_alpha_x += -vTdx_Toma + vTdxy_Toma * (pix.tm.S_y - r_y);
+            v_alpha_y += -vTdy_Toma + vTdxy_Toma * (pix.tm.S_x - r_x);
+                        v_alpha_xy -= vTdxy_Toma;
+
+            // ∂T_dx/∂α = T/(1-α) * (S_x - r_x), same for y
+            // ∂T_dxy/∂α = T/(1-α) * (-Q + S_y * r_x + S_x * r_y - r_xy - 2 * r_x * r_y), Q = T_dxy / T
+            v_alpha += vTdx_Toma * (pix.tm.S_x - r_x)
+                     + vTdy_Toma * (pix.tm.S_y - r_y)
+                     + vTdxy_Toma * (-pix.tm.Q + pix.tm.S_y * r_x + pix.tm.S_x * r_y - r_xy - 2.f * r_x * r_y);
+        }
+    }
+
+    // α, α_x, α_y, α_xy are all proportional to opacity: ∂α_*/∂o = α_* / o
     if (need_opacity) {
         grads.v_opacity = vis * v_alpha;
+        if constexpr (WITH_UPSCALE_GRADS) {
+            grads.v_opacity += vis * (v_alpha_x * g_x + v_alpha_y * g_y + v_alpha_xy * (g_x * g_y - c_b));
+        }
     }
 
     // ∂α/∂σ = -α, ∂σ/∂conic uses d directly
@@ -886,42 +939,6 @@ __forceinline__ __device__ SplatGrads splat_pixel_vjp(
     }
 
     if constexpr (WITH_UPSCALE_GRADS) {
-        const float3 v_dx = pix.up.v_dx, v_dy = pix.up.v_dy, v_dxy = pix.up.v_dxy;
-        // α_x = α * g_x, α_y = α * g_y (since ∂d/∂p = -1)
-        const float alpha_x = alpha * g_x;
-        const float alpha_y = alpha * g_y;
-        // α_xy = α * (g_x * g_y - b)
-        const float alpha_xy = alpha * (g_x * g_y - c_b);
-
-        if (need_rgb) {
-            grads.v_rgb += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
-        }
-
-        float v_alpha_x = dot(v_dx, c);
-        float v_alpha_y = dot(v_dy, c);
-        float v_alpha_xy = dot(v_dxy, c);
-        if constexpr (WITH_NORM) {
-            v_alpha_x += pix.norm.v_W_dx;
-            v_alpha_y += pix.norm.v_W_dy;
-            v_alpha_xy += pix.norm.v_W_dxy;
-        }
-
-        if constexpr (WITH_T) {
-            const float oma_inv = __frcp_rn(1.f - alpha);
-            const float T_over_oma = pix.tm.pix_T * oma_inv;
-            const float vTdx_Toma = pix.tm.v_T_dx * T_over_oma;
-            const float vTdy_Toma = pix.tm.v_T_dy * T_over_oma;
-            const float vTdxy_Toma = pix.tm.v_T_dxy * T_over_oma;
-            v_alpha_x -= vTdx_Toma;
-            v_alpha_y -= vTdy_Toma;
-            v_alpha_xy -= vTdxy_Toma;
-
-            // ∂T_dx/∂α = T/(1-α) * (S_x - α_x/(1-α)), same for y, xy
-            v_alpha += vTdx_Toma * (pix.tm.S_x - g_x * oma_inv);
-            v_alpha += vTdy_Toma * (pix.tm.S_y - g_y * oma_inv);
-            v_alpha += vTdxy_Toma * (pix.tm.S_xy - (g_x * g_y - c_b) * oma_inv);
-        }
-
         // Position gradients from α derivatives (∂α_x/∂μ, ∂α_y/∂μ, ∂α_xy/∂μ)
         // Note: no minus sign here unlike ∂α/∂μ = -α*g
         // For ∂α_x/∂μ_x = ∂(α*g_x)/∂μ_x = (∂α/∂μ_x)*g_x + α*(∂g_x/∂μ_x) = (-α*g_x)*g_x + α*a = α*(a - g_x²)
