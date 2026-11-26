@@ -265,389 +265,6 @@ __global__ void project_gaussians_backward_kernel_cholesky(
  */
 
 
-template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
-__global__ void rasterize_backward_kernel_unified(
-    const uint32_t num_images,
-    const uint32_t num_tiles_per_image,
-    const uint32_t tile_size,
-    const uint32_t n_isects,
-    const dim3 tile_bounds,
-    const dim3 img_size,
-    const unsigned extras,
-    const float norm_eps,
-    const int32_t* __restrict__ gaussian_ids_grouped,
-    const int32_t* __restrict__ tile_offsets,
-    const float2* __restrict__ xys,
-    const float3* __restrict__ conics,
-    const float3* __restrict__ rgbs,
-    const float* __restrict__ opacities,
-    const int* __restrict__ final_index,
-    const float* __restrict__ out_T,
-    const float* __restrict__ out_T_dx,
-    const float* __restrict__ out_T_dy,
-    const float* __restrict__ out_T_dxy,
-    const float* __restrict__ out_S_xy_cross,
-    const float3* __restrict__ out_img,
-    const float3* __restrict__ out_img_dx,
-    const float3* __restrict__ out_img_dy,
-    const float3* __restrict__ out_img_dxy,
-    const float4* __restrict__ out_weights,
-    const float3* __restrict__ v_out_img,
-    const float3* __restrict__ v_out_img_dx,
-    const float3* __restrict__ v_out_img_dy,
-    const float3* __restrict__ v_out_img_dxy,
-    const float* __restrict__ v_out_T,
-    const float* __restrict__ v_out_T_dx,
-    const float* __restrict__ v_out_T_dy,
-    const float* __restrict__ v_out_T_dxy,
-    float2* __restrict__ v_xy,
-    float2* __restrict__ v_xy_abs,
-    float3* __restrict__ v_conic,
-    float3* __restrict__ v_rgb,
-    float* __restrict__ v_opacity
-) {
-    auto block = cg::this_thread_block();
-    uint32_t image_id = block.group_index().x;
-    int32_t tile_id = block.group_index().y * tile_bounds.x + block.group_index().z;
-    unsigned i =
-        block.group_index().y * tile_size + block.thread_index().y;
-    unsigned j =
-        block.group_index().z * tile_size + block.thread_index().x;
-
-    // Offset per-image buffers
-    const uint32_t pixels_per_image = img_size.x * img_size.y;
-    tile_offsets += image_id * num_tiles_per_image;
-    final_index += image_id * pixels_per_image;
-    v_out_img += image_id * pixels_per_image;
-    if constexpr (WITH_UPSCALE_GRADS) {
-        v_out_img_dx += image_id * pixels_per_image;
-        v_out_img_dy += image_id * pixels_per_image;
-        v_out_img_dxy += image_id * pixels_per_image;
-    }
-    if constexpr (WITH_T) {
-        out_T += image_id * pixels_per_image;
-        v_out_T += image_id * pixels_per_image;
-        if constexpr (WITH_UPSCALE_GRADS) {
-            out_T_dx += image_id * pixels_per_image;
-            out_T_dy += image_id * pixels_per_image;
-            out_T_dxy += image_id * pixels_per_image;
-            out_S_xy_cross += image_id * pixels_per_image;
-            v_out_T_dx += image_id * pixels_per_image;
-            v_out_T_dy += image_id * pixels_per_image;
-            v_out_T_dxy += image_id * pixels_per_image;
-        }
-    }
-    if constexpr (WITH_NORM) {
-        out_img += image_id * pixels_per_image;
-        out_weights += image_id * pixels_per_image;
-        if constexpr (WITH_UPSCALE_GRADS) {
-            out_img_dx += image_id * pixels_per_image;
-            out_img_dy += image_id * pixels_per_image;
-            out_img_dxy += image_id * pixels_per_image;
-        }
-    }
-
-    const float px = (float)j + 0.5;
-    const float py = (float)i + 0.5;
-    const int32_t pix_id = min(i * img_size.x + j, img_size.x * img_size.y - 1);
-
-    const bool inside = (i < img_size.y && j < img_size.x);
-    const int bin_final = inside ? final_index[pix_id] : 0;
-
-    // which gaussians to look through in this tile (prefix sum format)
-    const int32_t range_start = tile_offsets[tile_id];
-    const bool is_last_tile = (image_id == num_images - 1) && (tile_id == (int32_t)num_tiles_per_image - 1);
-    const int32_t range_end = is_last_tile ? n_isects : tile_offsets[tile_id + 1];
-    const int2 range = {range_start, range_end};
-    const int block_size = block.size();
-    const int num_batches = (range.y - range.x + block_size - 1) / block_size;
-
-    __shared__ int32_t id_batch[MAX_BLOCK_SIZE];
-    __shared__ float2 xy_batch[MAX_BLOCK_SIZE];
-    __shared__ float3 conic_batch[MAX_BLOCK_SIZE];
-    __shared__ float3 rgbs_batch[MAX_BLOCK_SIZE];
-    __shared__ float opacity_batch[MAX_BLOCK_SIZE];
-    __shared__ float log_alpha_thresh_batch[MAX_BLOCK_SIZE];
-
-    float3 v_out = v_out_img[pix_id];
-    float v_T_val = 0.f;
-    float v_T_dx_val = 0.f, v_T_dy_val = 0.f, v_T_dxy_val = 0.f;
-    float S_x = 0.f, S_y = 0.f, S_xy = 0.f;
-    float3 v_dx = {0.f, 0.f, 0.f}, v_dy = {0.f, 0.f, 0.f}, v_dxy = {0.f, 0.f, 0.f};
-    float pix_T = 1.f;
-    if constexpr (WITH_UPSCALE_GRADS) {
-        v_dx = v_out_img_dx[pix_id];
-        v_dy = v_out_img_dy[pix_id];
-        v_dxy = v_out_img_dxy[pix_id];
-    }
-    if constexpr (WITH_T) {
-        pix_T = out_T[pix_id];
-        v_T_val = v_out_T[pix_id];
-        if constexpr (WITH_UPSCALE_GRADS) {
-            v_T_dx_val = v_out_T_dx[pix_id];
-            v_T_dy_val = v_out_T_dy[pix_id];
-            v_T_dxy_val = v_out_T_dxy[pix_id];
-            // Recover S from T derivatives: T_dx = -T * S_x => S_x = -T_dx / T
-            if (pix_T > 1e-8f) {
-                float inv_T = 1.f / pix_T;
-                S_x = -out_T_dx[pix_id] * inv_T;
-                S_y = -out_T_dy[pix_id] * inv_T;
-                // T_dxy = T * (S_x * S_y - S_xy - S_xy_cross)
-                // => S_xy = S_x * S_y - S_xy_cross - T_dxy / T
-                S_xy = S_x * S_y - out_S_xy_cross[pix_id] - out_T_dxy[pix_id] * inv_T;
-            }
-        }
-    }
-    const float v_T_pix_T = v_T_val * pix_T;
-
-    // WITH_NORM: incoming gradients are w.r.t. the normalized outputs
-    //   N = (I + eps * bg) / D, D = W + eps, N_x = (I_x - N W_x) / D, N_y = (I_y - N W_y) / D,
-    //   N_xy = (I_xy - N_x W_y - N_y W_x - N W_xy) / D.
-    // They are chained once per pixel to the raw sums: v_out / v_dx / v_dy / v_dxy become
-    // v_I / v_I_x / v_I_y / v_I_xy, v_W* are gradients w.r.t. W = sum(alpha_i) and its derivatives
-    // (added to v_alpha* of every gaussian).
-    float v_W = 0.f, v_W_dx = 0.f, v_W_dy = 0.f, v_W_dxy = 0.f;
-    if constexpr (WITH_NORM) {
-        const float4 wq = out_weights[pix_id];  // {W, W_x, W_y, W_xy}
-        const float inv_D = 1.f / (wq.x + norm_eps);
-        const float3 n = out_img[pix_id];
-        if constexpr (WITH_UPSCALE_GRADS) {
-            const float3 n_x = out_img_dx[pix_id];
-            const float3 n_y = out_img_dy[pix_id];
-            const float3 n_xy = out_img_dxy[pix_id];
-            // total cotangents of N_xy, N_x, N_y, N
-            const float3 u_xy = v_dxy;
-            const float3 u_x = v_dx - u_xy * (wq.z * inv_D);
-            const float3 u_y = v_dy - u_xy * (wq.y * inv_D);
-            const float3 u = v_out - (u_x * wq.y + u_y * wq.z + u_xy * wq.w) * inv_D;
-            v_W = -(dot(u, n) + dot(u_x, n_x) + dot(u_y, n_y) + dot(u_xy, n_xy)) * inv_D;
-            v_W_dx = -(dot(u_x, n) + dot(u_xy, n_y)) * inv_D;
-            v_W_dy = -(dot(u_y, n) + dot(u_xy, n_x)) * inv_D;
-            v_W_dxy = -dot(u_xy, n) * inv_D;
-            v_out = u * inv_D;
-            v_dx = u_x * inv_D;
-            v_dy = u_y * inv_D;
-            v_dxy = u_xy * inv_D;
-        } else {
-            v_W = -dot(v_out, n) * inv_D;
-            v_out = v_out * inv_D;
-        }
-    }
-
-    const int tr = block.thread_rank();
-    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-    const int warp_bin_final = cg::reduce(warp, bin_final, cg::greater<int>());
-
-    for (int b = 0; b < num_batches; ++b) {
-        block.sync();
-
-        const int batch_end = range.y - 1 - block_size * b;
-        int batch_size = min(block_size, batch_end + 1 - range.x);
-        const int idx = batch_end - tr;
-        if (idx >= range.x) {
-            int32_t g_id = gaussian_ids_grouped[idx];
-            id_batch[tr] = g_id;
-            xy_batch[tr] = xys[g_id];
-            conic_batch[tr] = conics[g_id];
-            float3 c = rgbs[g_id];
-            float o = opacities ? opacities[g_id] : 1.0f;
-            if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
-                c.x = 1.f / (1.f + __expf(-c.x));
-                c.y = 1.f / (1.f + __expf(-c.y));
-                c.z = 1.f / (1.f + __expf(-c.z));
-                if (opacities) {
-                    o = 1.f / (1.f + __expf(-o));
-                }
-            }
-            rgbs_batch[tr] = c;
-            opacity_batch[tr] = o;
-            log_alpha_thresh_batch[tr] = logf(SNUGBOX_ALPHA_INV * o);
-        }
-        block.sync();
-
-        for (int t = max(0, batch_end - warp_bin_final); t < batch_size; ++t) {
-            int valid = inside;
-            if (batch_end - t > bin_final) {
-                valid = 0;
-            }
-            float alpha;
-            float2 d;
-            float3 conic;
-            float vis;
-            if (valid) {
-                conic = conic_batch[t];
-                const float opacity = opacity_batch[t];
-                float2 xy = xy_batch[t];
-                // d = μ - p (classical 3DGS convention: center - pixel)
-                d = {xy.x - px, xy.y - py};
-                float sigma = 0.5f * (conic.x * d.x * d.x +
-                                      conic.z * d.y * d.y) +
-                              conic.y * d.x * d.y;
-                if (sigma < 0.f || sigma > log_alpha_thresh_batch[t]) {
-                    valid = 0;
-                } else {
-                    vis = __expf(-sigma);
-                    alpha = min(0.999f, opacity * vis);
-                }
-            }
-            if (!warp.any(valid)) {
-                continue;
-            }
-            // v_rgb / v_xy / v_xy_abs / v_opacity may be nullptr (gradient not requested):
-            // their per-pixel math, warp reductions and atomics are skipped
-            float3 v_rgb_local = {0.f, 0.f, 0.f};
-            float3 v_conic_local = {0.f, 0.f, 0.f};
-            float2 v_xy_local = {0.f, 0.f};
-            float2 v_xy_abs_local = {0.f, 0.f};
-            float v_opacity_local = 0.f;
-
-            if (valid) {
-                const float3 c = rgbs_batch[t];
-                float v_alpha = dot(c, v_out) - v_T_pix_T / (1.f - alpha);
-                if constexpr (WITH_NORM) {
-                    v_alpha += v_W;
-                }
-
-                // ∂L/∂c = v_I * α
-                if (v_rgb) {
-                    v_rgb_local = v_out * alpha;
-                }
-
-                // g_x, g_y = gradient of sigma w.r.t. d
-                const float dx = d.x, dy = d.y;
-                const float dx2 = dx * dx, dy2 = dy * dy, dxdy = dx * dy;
-                const float c_a = conic.x, c_b = conic.y, c_c = conic.z;
-                const float g_x = c_a * dx + c_b * dy;
-                const float g_y = c_b * dx + c_c * dy;
-
-                if (v_opacity) {
-                    v_opacity_local = vis * v_alpha;
-                }
-
-                // ∂α/∂σ = -α, ∂σ/∂conic uses d directly
-                const float v_sigma = -alpha * v_alpha;
-                v_conic_local = {0.5f * v_sigma * dx2,
-                                 v_sigma * dxdy,
-                                 0.5f * v_sigma * dy2};
-
-                // ∂α/∂μ = -α * g (since d = μ - p, ∂d/∂μ = +1, ∂σ/∂μ = g, ∂α/∂μ = -α*g)
-                if (v_xy || v_xy_abs) {
-                    v_xy_local = {-alpha * v_alpha * g_x, -alpha * v_alpha * g_y};
-                }
-
-                if constexpr (WITH_UPSCALE_GRADS) {
-                    // α_x = α * g_x, α_y = α * g_y (since ∂d/∂p = -1)
-                    const float alpha_x = alpha * g_x;
-                    const float alpha_y = alpha * g_y;
-                    // α_xy = α * (g_x * g_y - b)
-                    const float alpha_xy = alpha * (g_x * g_y - c_b);
-
-                    if (v_rgb) {
-                        v_rgb_local += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
-                    }
-
-                    float v_alpha_x = dot(v_dx, c);
-                    float v_alpha_y = dot(v_dy, c);
-                    float v_alpha_xy = dot(v_dxy, c);
-                    if constexpr (WITH_NORM) {
-                        v_alpha_x += v_W_dx;
-                        v_alpha_y += v_W_dy;
-                        v_alpha_xy += v_W_dxy;
-                    }
-
-                    if constexpr (WITH_T) {
-                        const float oma_inv = __frcp_rn(1.f - alpha);
-                        const float T_over_oma = pix_T * oma_inv;
-                        const float vTdx_Toma = v_T_dx_val * T_over_oma;
-                        const float vTdy_Toma = v_T_dy_val * T_over_oma;
-                        const float vTdxy_Toma = v_T_dxy_val * T_over_oma;
-                        v_alpha_x -= vTdx_Toma;
-                        v_alpha_y -= vTdy_Toma;
-                        v_alpha_xy -= vTdxy_Toma;
-
-                        // ∂T_dx/∂α = T/(1-α) * (S_x - α_x/(1-α)), same for y, xy
-                        v_alpha += vTdx_Toma * (S_x - g_x * oma_inv);
-                        v_alpha += vTdy_Toma * (S_y - g_y * oma_inv);
-                        v_alpha += vTdxy_Toma * (S_xy - (g_x * g_y - c_b) * oma_inv);
-                    }
-
-                    // Position gradients from α derivatives (∂α_x/∂μ, ∂α_y/∂μ, ∂α_xy/∂μ)
-                    // Note: no minus sign here unlike ∂α/∂μ = -α*g
-                    // For ∂α_x/∂μ_x = ∂(α*g_x)/∂μ_x = (∂α/∂μ_x)*g_x + α*(∂g_x/∂μ_x) = (-α*g_x)*g_x + α*a = α*(a - g_x²)
-                    // The minus from ∂α/∂μ is absorbed into the final formulas.
-                    const float gx2 = g_x * g_x, gy2 = g_y * g_y, gxgy = g_x * g_y;
-                    if (v_xy || v_xy_abs) {
-                        v_xy_local.x += alpha * (v_alpha_x * (c_a - gx2) + v_alpha_y * (c_b - gxgy) + v_alpha_xy * (-gx2 * g_y + 2.f * c_b * g_x + c_a * g_y));
-                        v_xy_local.y += alpha * (v_alpha_x * (c_b - gxgy) + v_alpha_y * (c_c - gy2) + v_alpha_xy * (-g_x * gy2 + 2.f * c_b * g_y + c_c * g_x));
-                    }
-
-                    // Conic gradients from α derivatives
-                    const float P = gxgy - c_b;
-                    v_conic_local.x += alpha * (v_alpha_x * (dx - 0.5f * dx2 * g_x) + v_alpha_y * (-0.5f * dx2 * g_y) + v_alpha_xy * (-0.5f * dx2 * P + dx * g_y));
-                    v_conic_local.y += alpha * (v_alpha_x * (dy - dxdy * g_x) + v_alpha_y * (dx - dxdy * g_y) + v_alpha_xy * (-dxdy * P + dy * g_y + dx * g_x - 1.f));
-                    v_conic_local.z += alpha * (v_alpha_x * (-0.5f * dy2 * g_x) + v_alpha_y * (dy - 0.5f * dy2 * g_y) + v_alpha_xy * (-0.5f * dy2 * P + dy * g_x));
-                }
-                if (v_xy_abs) {
-                    v_xy_abs_local = {fabsf(v_xy_local.x), fabsf(v_xy_local.y)};
-                }
-            }
-            if (v_rgb) {
-                warpSum3(v_rgb_local, warp);
-            }
-            warpSum3(v_conic_local, warp);
-            if (v_xy) {
-                warpSum2(v_xy_local, warp);
-            }
-            if (v_xy_abs) {
-                warpSum2(v_xy_abs_local, warp);
-            }
-            if (v_opacity) {
-                warpSum(v_opacity_local, warp);
-            }
-            if (warp.thread_rank() == 0) {
-                int32_t g = id_batch[t];
-                if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
-                    float3 c = rgbs_batch[t];
-                    v_rgb_local.x *= c.x * (1.f - c.x);
-                    v_rgb_local.y *= c.y * (1.f - c.y);
-                    v_rgb_local.z *= c.z * (1.f - c.z);
-                    if (v_opacity) {
-                        float o = opacity_batch[t];
-                        v_opacity_local *= o * (1.f - o);
-                    }
-                }
-                if (v_rgb) {
-                    float* v_rgb_ptr = (float*)(v_rgb);
-                    atomicAdd(v_rgb_ptr + 3*g + 0, v_rgb_local.x);
-                    atomicAdd(v_rgb_ptr + 3*g + 1, v_rgb_local.y);
-                    atomicAdd(v_rgb_ptr + 3*g + 2, v_rgb_local.z);
-                }
-
-                float* v_conic_ptr = (float*)(v_conic);
-                atomicAdd(v_conic_ptr + 3*g + 0, v_conic_local.x);
-                atomicAdd(v_conic_ptr + 3*g + 1, v_conic_local.y);
-                atomicAdd(v_conic_ptr + 3*g + 2, v_conic_local.z);
-
-                if (v_xy) {
-                    float* v_xy_ptr = (float*)(v_xy);
-                    atomicAdd(v_xy_ptr + 2*g + 0, v_xy_local.x);
-                    atomicAdd(v_xy_ptr + 2*g + 1, v_xy_local.y);
-                }
-
-                if (v_xy_abs) {
-                    float* v_xy_abs_ptr = (float*)(v_xy_abs);
-                    atomicAdd(v_xy_abs_ptr + 2*g + 0, v_xy_abs_local.x);
-                    atomicAdd(v_xy_abs_ptr + 2*g + 1, v_xy_abs_local.y);
-                }
-
-                if (v_opacity) {
-                    atomicAdd(v_opacity + g, v_opacity_local);
-                }
-            }
-        }
-    }
-}
-
 // ============================================================================
 // Math shared by the per-pixel and per-splat variants of the rasterization backward
 // ============================================================================
@@ -1008,6 +625,192 @@ __forceinline__ __device__ void atomic_add_splat_grads(
 
     if (v_opacity) {
         atomicAdd(v_opacity + g, grads.v_opacity);
+    }
+}
+
+
+template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
+__global__ void rasterize_backward_kernel_unified(
+    const uint32_t num_images,
+    const uint32_t num_tiles_per_image,
+    const uint32_t tile_size,
+    const uint32_t n_isects,
+    const dim3 tile_bounds,
+    const dim3 img_size,
+    const unsigned extras,
+    const float norm_eps,
+    const int32_t* __restrict__ gaussian_ids_grouped,
+    const int32_t* __restrict__ tile_offsets,
+    const float2* __restrict__ xys,
+    const float3* __restrict__ conics,
+    const float3* __restrict__ rgbs,
+    const float* __restrict__ opacities,
+    const int* __restrict__ final_index,
+    const float* __restrict__ out_T,
+    const float* __restrict__ out_T_dx,
+    const float* __restrict__ out_T_dy,
+    const float* __restrict__ out_T_dxy,
+    const float* __restrict__ out_S_xy_cross,
+    const float3* __restrict__ out_img,
+    const float3* __restrict__ out_img_dx,
+    const float3* __restrict__ out_img_dy,
+    const float3* __restrict__ out_img_dxy,
+    const float4* __restrict__ out_weights,
+    const float3* __restrict__ v_out_img,
+    const float3* __restrict__ v_out_img_dx,
+    const float3* __restrict__ v_out_img_dy,
+    const float3* __restrict__ v_out_img_dxy,
+    const float* __restrict__ v_out_T,
+    const float* __restrict__ v_out_T_dx,
+    const float* __restrict__ v_out_T_dy,
+    const float* __restrict__ v_out_T_dxy,
+    float2* __restrict__ v_xy,
+    float2* __restrict__ v_xy_abs,
+    float3* __restrict__ v_conic,
+    float3* __restrict__ v_rgb,
+    float* __restrict__ v_opacity
+) {
+    auto block = cg::this_thread_block();
+    uint32_t image_id = block.group_index().x;
+    int32_t tile_id = block.group_index().y * tile_bounds.x + block.group_index().z;
+    unsigned i =
+        block.group_index().y * tile_size + block.thread_index().y;
+    unsigned j =
+        block.group_index().z * tile_size + block.thread_index().x;
+
+    // Offset per-image buffers
+    const uint32_t pixels_per_image = img_size.x * img_size.y;
+    tile_offsets += image_id * num_tiles_per_image;
+    final_index += image_id * pixels_per_image;
+    v_out_img += image_id * pixels_per_image;
+    if constexpr (WITH_UPSCALE_GRADS) {
+        v_out_img_dx += image_id * pixels_per_image;
+        v_out_img_dy += image_id * pixels_per_image;
+        v_out_img_dxy += image_id * pixels_per_image;
+    }
+    if constexpr (WITH_T) {
+        out_T += image_id * pixels_per_image;
+        v_out_T += image_id * pixels_per_image;
+        if constexpr (WITH_UPSCALE_GRADS) {
+            out_T_dx += image_id * pixels_per_image;
+            out_T_dy += image_id * pixels_per_image;
+            out_T_dxy += image_id * pixels_per_image;
+            out_S_xy_cross += image_id * pixels_per_image;
+            v_out_T_dx += image_id * pixels_per_image;
+            v_out_T_dy += image_id * pixels_per_image;
+            v_out_T_dxy += image_id * pixels_per_image;
+        }
+    }
+    if constexpr (WITH_NORM) {
+        out_img += image_id * pixels_per_image;
+        out_weights += image_id * pixels_per_image;
+        if constexpr (WITH_UPSCALE_GRADS) {
+            out_img_dx += image_id * pixels_per_image;
+            out_img_dy += image_id * pixels_per_image;
+            out_img_dxy += image_id * pixels_per_image;
+        }
+    }
+
+    const float px = (float)j + 0.5;
+    const float py = (float)i + 0.5;
+    const int32_t pix_id = min(i * img_size.x + j, img_size.x * img_size.y - 1);
+
+    const bool inside = (i < img_size.y && j < img_size.x);
+    const int bin_final = inside ? final_index[pix_id] : 0;
+
+    // which gaussians to look through in this tile (prefix sum format)
+    const int32_t range_start = tile_offsets[tile_id];
+    const bool is_last_tile = (image_id == num_images - 1) && (tile_id == (int32_t)num_tiles_per_image - 1);
+    const int32_t range_end = is_last_tile ? n_isects : tile_offsets[tile_id + 1];
+    const int2 range = {range_start, range_end};
+    const int block_size = block.size();
+    const int num_batches = (range.y - range.x + block_size - 1) / block_size;
+
+    __shared__ int32_t id_batch[MAX_BLOCK_SIZE];
+    __shared__ SplatParams splat_batch[MAX_BLOCK_SIZE];
+
+    const PixelCotangents pix = load_pixel_cotangents<WITH_T, WITH_UPSCALE_GRADS, WITH_NORM>(
+        pix_id, norm_eps,
+        out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross,
+        out_img, out_img_dx, out_img_dy, out_img_dxy, out_weights,
+        v_out_img, v_out_img_dx, v_out_img_dy, v_out_img_dxy,
+        v_out_T, v_out_T_dx, v_out_T_dy, v_out_T_dxy
+    );
+    const bool need_rgb = v_rgb != nullptr;
+    const bool need_xy = v_xy || v_xy_abs;
+    const bool need_opacity = v_opacity != nullptr;
+
+    const int tr = block.thread_rank();
+    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+    const int warp_bin_final = cg::reduce(warp, bin_final, cg::greater<int>());
+
+    for (int b = 0; b < num_batches; ++b) {
+        block.sync();
+
+        const int batch_end = range.y - 1 - block_size * b;
+        int batch_size = min(block_size, batch_end + 1 - range.x);
+        const int idx = batch_end - tr;
+        if (idx >= range.x) {
+            int32_t g_id = gaussian_ids_grouped[idx];
+            id_batch[tr] = g_id;
+            splat_batch[tr] = load_splat_params(g_id, extras, xys, conics, rgbs, opacities);
+        }
+        block.sync();
+
+        for (int t = max(0, batch_end - warp_bin_final); t < batch_size; ++t) {
+            int valid = inside;
+            if (batch_end - t > bin_final) {
+                valid = 0;
+            }
+            float alpha;
+            float2 d;
+            float vis;
+            if (valid) {
+                valid = splat_alpha_at_pixel(px, py, splat_batch[t], d, vis, alpha);
+            }
+            if (!warp.any(valid)) {
+                continue;
+            }
+            // v_rgb / v_xy / v_xy_abs / v_opacity may be nullptr (gradient not requested):
+            // their per-pixel math, warp reductions and atomics are skipped
+            SplatGrads grads = {};
+            float2 v_xy_abs_local = {0.f, 0.f};
+
+            if (valid) {
+                grads = splat_pixel_vjp<WITH_T, WITH_UPSCALE_GRADS, WITH_NORM>(
+                    splat_batch[t], d, vis, alpha, pix, need_rgb, need_xy, need_opacity
+                );
+
+                if (v_xy_abs) {
+                    v_xy_abs_local = {fabsf(grads.v_xy.x), fabsf(grads.v_xy.y)};
+                }
+            }
+            if (v_rgb) {
+                warpSum3(grads.v_rgb, warp);
+            }
+            warpSum3(grads.v_conic, warp);
+            if (v_xy) {
+                warpSum2(grads.v_xy, warp);
+            }
+            if (v_xy_abs) {
+                warpSum2(v_xy_abs_local, warp);
+            }
+            if (v_opacity) {
+                warpSum(grads.v_opacity, warp);
+            }
+            if (warp.thread_rank() == 0) {
+                atomic_add_splat_grads(
+                    id_batch[t], splat_batch[t], grads, v_xy_abs_local, extras,
+                    v_xy, v_xy_abs, v_conic, v_rgb, v_opacity
+                );
+            }
+
+
+
+
+                }
+            }
+        }
     }
 }
 
