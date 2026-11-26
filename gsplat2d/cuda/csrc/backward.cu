@@ -648,6 +648,352 @@ __global__ void rasterize_backward_kernel_unified(
     }
 }
 
+// ============================================================================
+// Math shared by the per-pixel and per-splat variants of the rasterization backward
+// ============================================================================
+
+// Per-pixel constants of the backward pass, grouped by the template flag that needs them
+// (the per-splat kernel keeps in shared memory only the groups of its instantiation)
+struct PixelUpscaleCotangents {
+    float3 v_dx, v_dy, v_dxy;
+};
+
+struct PixelTCotangents {
+    float pix_T;
+    float v_T_pix_T;                // v_T * T
+    float v_T_dx, v_T_dy, v_T_dxy;  // WITH_UPSCALE_GRADS
+    float S_x, S_y, S_xy;           // WITH_UPSCALE_GRADS: recovered from T derivatives
+};
+
+struct PixelNormCotangents {
+    float v_W, v_W_dx, v_W_dy, v_W_dxy;
+};
+
+struct PixelCotangents {
+    float3 v_out;
+    PixelUpscaleCotangents up;  // WITH_UPSCALE_GRADS
+    PixelTCotangents tm;        // WITH_T
+    PixelNormCotangents norm;   // WITH_NORM
+};
+
+// Splat parameters as the rasterizer uses them: activations applied, alpha threshold precomputed
+struct SplatParams {
+    float2 xy;
+    float3 conic;
+    float3 rgb;
+    float opacity;
+    float log_alpha_thresh;
+};
+
+// Gradients of one splat: contribution of a single pixel or a sum over pixels
+struct SplatGrads {
+    float3 v_rgb;
+    float3 v_conic;
+    float2 v_xy;
+    float v_opacity;
+};
+
+// Reads the incoming gradients of one pixel and chains them once to the constants used by
+// every (splat, pixel) pair. Buffers of disabled template flags are not read.
+template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
+__forceinline__ __device__ PixelCotangents load_pixel_cotangents(
+    const uint32_t pix_id,
+    const float norm_eps,
+    const float* __restrict__ out_T,
+    const float* __restrict__ out_T_dx,
+    const float* __restrict__ out_T_dy,
+    const float* __restrict__ out_T_dxy,
+    const float* __restrict__ out_S_xy_cross,
+    const float3* __restrict__ out_img,
+    const float3* __restrict__ out_img_dx,
+    const float3* __restrict__ out_img_dy,
+    const float3* __restrict__ out_img_dxy,
+    const float4* __restrict__ out_weights,
+    const float3* __restrict__ v_out_img,
+    const float3* __restrict__ v_out_img_dx,
+    const float3* __restrict__ v_out_img_dy,
+    const float3* __restrict__ v_out_img_dxy,
+    const float* __restrict__ v_out_T,
+    const float* __restrict__ v_out_T_dx,
+    const float* __restrict__ v_out_T_dy,
+    const float* __restrict__ v_out_T_dxy
+) {
+    float3 v_out = v_out_img[pix_id];
+    float v_T_val = 0.f;
+    float v_T_dx_val = 0.f, v_T_dy_val = 0.f, v_T_dxy_val = 0.f;
+    float S_x = 0.f, S_y = 0.f, S_xy = 0.f;
+    float3 v_dx = {0.f, 0.f, 0.f}, v_dy = {0.f, 0.f, 0.f}, v_dxy = {0.f, 0.f, 0.f};
+    float pix_T = 1.f;
+    if constexpr (WITH_UPSCALE_GRADS) {
+        v_dx = v_out_img_dx[pix_id];
+        v_dy = v_out_img_dy[pix_id];
+        v_dxy = v_out_img_dxy[pix_id];
+    }
+    if constexpr (WITH_T) {
+        pix_T = out_T[pix_id];
+        v_T_val = v_out_T[pix_id];
+        if constexpr (WITH_UPSCALE_GRADS) {
+            v_T_dx_val = v_out_T_dx[pix_id];
+            v_T_dy_val = v_out_T_dy[pix_id];
+            v_T_dxy_val = v_out_T_dxy[pix_id];
+            // Recover S from T derivatives: T_dx = -T * S_x => S_x = -T_dx / T
+            if (pix_T > 1e-8f) {
+                float inv_T = 1.f / pix_T;
+                S_x = -out_T_dx[pix_id] * inv_T;
+                S_y = -out_T_dy[pix_id] * inv_T;
+                // T_dxy = T * (S_x * S_y - S_xy - S_xy_cross)
+                // => S_xy = S_x * S_y - S_xy_cross - T_dxy / T
+                S_xy = S_x * S_y - out_S_xy_cross[pix_id] - out_T_dxy[pix_id] * inv_T;
+            }
+        }
+    }
+    const float v_T_pix_T = v_T_val * pix_T;
+
+    // WITH_NORM: incoming gradients are w.r.t. the normalized outputs
+    //   N = (I + eps * bg) / D, D = W + eps, N_x = (I_x - N W_x) / D, N_y = (I_y - N W_y) / D,
+    //   N_xy = (I_xy - N_x W_y - N_y W_x - N W_xy) / D.
+    // They are chained once per pixel to the raw sums: v_out / v_dx / v_dy / v_dxy become
+    // v_I / v_I_x / v_I_y / v_I_xy, v_W* are gradients w.r.t. W = sum(alpha_i) and its derivatives
+    // (added to v_alpha* of every gaussian).
+    float v_W = 0.f, v_W_dx = 0.f, v_W_dy = 0.f, v_W_dxy = 0.f;
+    if constexpr (WITH_NORM) {
+        const float4 wq = out_weights[pix_id];  // {W, W_x, W_y, W_xy}
+        const float inv_D = 1.f / (wq.x + norm_eps);
+        const float3 n = out_img[pix_id];
+        if constexpr (WITH_UPSCALE_GRADS) {
+            const float3 n_x = out_img_dx[pix_id];
+            const float3 n_y = out_img_dy[pix_id];
+            const float3 n_xy = out_img_dxy[pix_id];
+            // total cotangents of N_xy, N_x, N_y, N
+            const float3 u_xy = v_dxy;
+            const float3 u_x = v_dx - u_xy * (wq.z * inv_D);
+            const float3 u_y = v_dy - u_xy * (wq.y * inv_D);
+            const float3 u = v_out - (u_x * wq.y + u_y * wq.z + u_xy * wq.w) * inv_D;
+            v_W = -(dot(u, n) + dot(u_x, n_x) + dot(u_y, n_y) + dot(u_xy, n_xy)) * inv_D;
+            v_W_dx = -(dot(u_x, n) + dot(u_xy, n_y)) * inv_D;
+            v_W_dy = -(dot(u_y, n) + dot(u_xy, n_x)) * inv_D;
+            v_W_dxy = -dot(u_xy, n) * inv_D;
+            v_out = u * inv_D;
+            v_dx = u_x * inv_D;
+            v_dy = u_y * inv_D;
+            v_dxy = u_xy * inv_D;
+        } else {
+            v_W = -dot(v_out, n) * inv_D;
+            v_out = v_out * inv_D;
+        }
+    }
+
+    return {
+        v_out,
+        {v_dx, v_dy, v_dxy},
+        {pix_T, v_T_pix_T, v_T_dx_val, v_T_dy_val, v_T_dxy_val, S_x, S_y, S_xy},
+        {v_W, v_W_dx, v_W_dy, v_W_dxy}
+    };
+}
+
+__forceinline__ __device__ SplatParams load_splat_params(
+    const int32_t g_id,
+    const unsigned extras,
+    const float2* __restrict__ xys,
+    const float3* __restrict__ conics,
+    const float3* __restrict__ rgbs,
+    const float* __restrict__ opacities
+) {
+    float3 c = rgbs[g_id];
+    float o = opacities ? opacities[g_id] : 1.0f;
+    if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
+        c.x = 1.f / (1.f + __expf(-c.x));
+        c.y = 1.f / (1.f + __expf(-c.y));
+        c.z = 1.f / (1.f + __expf(-c.z));
+        if (opacities) {
+            o = 1.f / (1.f + __expf(-o));
+        }
+    }
+    return {xys[g_id], conics[g_id], c, o, logf(SNUGBOX_ALPHA_INV * o)};
+}
+
+// Alpha test of one (splat, pixel) pair, same as in the forward pass.
+// Returns false if the splat does not contribute to the pixel; otherwise sets d, vis, alpha.
+__forceinline__ __device__ bool splat_alpha_at_pixel(
+    const float px,
+    const float py,
+    const SplatParams& splat,
+    float2& d,
+    float& vis,
+    float& alpha
+) {
+    const float3 conic = splat.conic;
+    // d = μ - p (classical 3DGS convention: center - pixel)
+    d = {splat.xy.x - px, splat.xy.y - py};
+    const float sigma = 0.5f * (conic.x * d.x * d.x +
+                                conic.z * d.y * d.y) +
+                        conic.y * d.x * d.y;
+    if (sigma < 0.f || sigma > splat.log_alpha_thresh) {
+        return false;
+    }
+    vis = __expf(-sigma);
+    alpha = min(0.999f, splat.opacity * vis);
+    return true;
+}
+
+// VJP of one (splat, pixel) pair that passed splat_alpha_at_pixel: contribution of the pixel
+// to the gradients of the splat. need_* = false: gradient not requested, its math is skipped
+// and the field stays zero.
+template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
+__forceinline__ __device__ SplatGrads splat_pixel_vjp(
+    const SplatParams& splat,
+    const float2 d,
+    const float vis,
+    const float alpha,
+    const PixelCotangents& pix,
+    const bool need_rgb,
+    const bool need_xy,
+    const bool need_opacity
+) {
+    SplatGrads grads = {};
+    const float3 conic = splat.conic;
+    const float3 c = splat.rgb;
+    float v_alpha = dot(c, pix.v_out) - pix.tm.v_T_pix_T / (1.f - alpha);
+    if constexpr (WITH_NORM) {
+        v_alpha += pix.norm.v_W;
+    }
+
+    // ∂L/∂c = v_I * α
+    if (need_rgb) {
+        grads.v_rgb = pix.v_out * alpha;
+    }
+
+    // g_x, g_y = gradient of sigma w.r.t. d
+    const float dx = d.x, dy = d.y;
+    const float dx2 = dx * dx, dy2 = dy * dy, dxdy = dx * dy;
+    const float c_a = conic.x, c_b = conic.y, c_c = conic.z;
+    const float g_x = c_a * dx + c_b * dy;
+    const float g_y = c_b * dx + c_c * dy;
+
+    if (need_opacity) {
+        grads.v_opacity = vis * v_alpha;
+    }
+
+    // ∂α/∂σ = -α, ∂σ/∂conic uses d directly
+    const float v_sigma = -alpha * v_alpha;
+    grads.v_conic = {0.5f * v_sigma * dx2,
+                     v_sigma * dxdy,
+                     0.5f * v_sigma * dy2};
+
+    // ∂α/∂μ = -α * g (since d = μ - p, ∂d/∂μ = +1, ∂σ/∂μ = g, ∂α/∂μ = -α*g)
+    if (need_xy) {
+        grads.v_xy = {-alpha * v_alpha * g_x, -alpha * v_alpha * g_y};
+    }
+
+    if constexpr (WITH_UPSCALE_GRADS) {
+        const float3 v_dx = pix.up.v_dx, v_dy = pix.up.v_dy, v_dxy = pix.up.v_dxy;
+        // α_x = α * g_x, α_y = α * g_y (since ∂d/∂p = -1)
+        const float alpha_x = alpha * g_x;
+        const float alpha_y = alpha * g_y;
+        // α_xy = α * (g_x * g_y - b)
+        const float alpha_xy = alpha * (g_x * g_y - c_b);
+
+        if (need_rgb) {
+            grads.v_rgb += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
+        }
+
+        float v_alpha_x = dot(v_dx, c);
+        float v_alpha_y = dot(v_dy, c);
+        float v_alpha_xy = dot(v_dxy, c);
+        if constexpr (WITH_NORM) {
+            v_alpha_x += pix.norm.v_W_dx;
+            v_alpha_y += pix.norm.v_W_dy;
+            v_alpha_xy += pix.norm.v_W_dxy;
+        }
+
+        if constexpr (WITH_T) {
+            const float oma_inv = __frcp_rn(1.f - alpha);
+            const float T_over_oma = pix.tm.pix_T * oma_inv;
+            const float vTdx_Toma = pix.tm.v_T_dx * T_over_oma;
+            const float vTdy_Toma = pix.tm.v_T_dy * T_over_oma;
+            const float vTdxy_Toma = pix.tm.v_T_dxy * T_over_oma;
+            v_alpha_x -= vTdx_Toma;
+            v_alpha_y -= vTdy_Toma;
+            v_alpha_xy -= vTdxy_Toma;
+
+            // ∂T_dx/∂α = T/(1-α) * (S_x - α_x/(1-α)), same for y, xy
+            v_alpha += vTdx_Toma * (pix.tm.S_x - g_x * oma_inv);
+            v_alpha += vTdy_Toma * (pix.tm.S_y - g_y * oma_inv);
+            v_alpha += vTdxy_Toma * (pix.tm.S_xy - (g_x * g_y - c_b) * oma_inv);
+        }
+
+        // Position gradients from α derivatives (∂α_x/∂μ, ∂α_y/∂μ, ∂α_xy/∂μ)
+        // Note: no minus sign here unlike ∂α/∂μ = -α*g
+        // For ∂α_x/∂μ_x = ∂(α*g_x)/∂μ_x = (∂α/∂μ_x)*g_x + α*(∂g_x/∂μ_x) = (-α*g_x)*g_x + α*a = α*(a - g_x²)
+        // The minus from ∂α/∂μ is absorbed into the final formulas.
+        const float gx2 = g_x * g_x, gy2 = g_y * g_y, gxgy = g_x * g_y;
+        if (need_xy) {
+            grads.v_xy.x += alpha * (v_alpha_x * (c_a - gx2) + v_alpha_y * (c_b - gxgy) + v_alpha_xy * (-gx2 * g_y + 2.f * c_b * g_x + c_a * g_y));
+            grads.v_xy.y += alpha * (v_alpha_x * (c_b - gxgy) + v_alpha_y * (c_c - gy2) + v_alpha_xy * (-g_x * gy2 + 2.f * c_b * g_y + c_c * g_x));
+        }
+
+        // Conic gradients from α derivatives
+        const float P = gxgy - c_b;
+        grads.v_conic.x += alpha * (v_alpha_x * (dx - 0.5f * dx2 * g_x) + v_alpha_y * (-0.5f * dx2 * g_y) + v_alpha_xy * (-0.5f * dx2 * P + dx * g_y));
+        grads.v_conic.y += alpha * (v_alpha_x * (dy - dxdy * g_x) + v_alpha_y * (dx - dxdy * g_y) + v_alpha_xy * (-dxdy * P + dy * g_y + dx * g_x - 1.f));
+        grads.v_conic.z += alpha * (v_alpha_x * (-0.5f * dy2 * g_x) + v_alpha_y * (dy - 0.5f * dy2 * g_y) + v_alpha_xy * (-0.5f * dy2 * P + dy * g_x));
+    }
+    return grads;
+}
+
+// Chains the summed gradients of splat g through the color / opacity activations and adds
+// them to the output buffers. nullptr buffer = gradient not requested.
+__forceinline__ __device__ void atomic_add_splat_grads(
+    const int32_t g,
+    const SplatParams& splat,
+    SplatGrads grads,
+    const float2 v_xy_abs_sum,
+    const unsigned extras,
+    float2* __restrict__ v_xy,
+    float2* __restrict__ v_xy_abs,
+    float3* __restrict__ v_conic,
+    float3* __restrict__ v_rgb,
+    float* __restrict__ v_opacity
+) {
+    if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
+        const float3 c = splat.rgb;
+        grads.v_rgb.x *= c.x * (1.f - c.x);
+        grads.v_rgb.y *= c.y * (1.f - c.y);
+        grads.v_rgb.z *= c.z * (1.f - c.z);
+        if (v_opacity) {
+            const float o = splat.opacity;
+            grads.v_opacity *= o * (1.f - o);
+        }
+    }
+    if (v_rgb) {
+        float* v_rgb_ptr = (float*)(v_rgb);
+        atomicAdd(v_rgb_ptr + 3*g + 0, grads.v_rgb.x);
+        atomicAdd(v_rgb_ptr + 3*g + 1, grads.v_rgb.y);
+        atomicAdd(v_rgb_ptr + 3*g + 2, grads.v_rgb.z);
+    }
+
+    float* v_conic_ptr = (float*)(v_conic);
+    atomicAdd(v_conic_ptr + 3*g + 0, grads.v_conic.x);
+    atomicAdd(v_conic_ptr + 3*g + 1, grads.v_conic.y);
+    atomicAdd(v_conic_ptr + 3*g + 2, grads.v_conic.z);
+
+    if (v_xy) {
+        float* v_xy_ptr = (float*)(v_xy);
+        atomicAdd(v_xy_ptr + 2*g + 0, grads.v_xy.x);
+        atomicAdd(v_xy_ptr + 2*g + 1, grads.v_xy.y);
+    }
+
+    if (v_xy_abs) {
+        float* v_xy_abs_ptr = (float*)(v_xy_abs);
+        atomicAdd(v_xy_abs_ptr + 2*g + 0, v_xy_abs_sum.x);
+        atomicAdd(v_xy_abs_ptr + 2*g + 1, v_xy_abs_sum.y);
+    }
+
+    if (v_opacity) {
+        atomicAdd(v_opacity + g, grads.v_opacity);
+    }
+}
+
 #define INSTANTIATE_RASTERIZE_BWD(WITH_T, WITH_UPSCALE, WITH_NORM) \
 template __global__ void rasterize_backward_kernel_unified<WITH_T, WITH_UPSCALE, WITH_NORM>( \
     const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, \
