@@ -444,6 +444,8 @@ __global__ void rasterize_backward_kernel_unified(
             if (!warp.any(valid)) {
                 continue;
             }
+            // v_rgb / v_xy / v_xy_abs / v_opacity may be nullptr (gradient not requested):
+            // their per-pixel math, warp reductions and atomics are skipped
             float3 v_rgb_local = {0.f, 0.f, 0.f};
             float3 v_conic_local = {0.f, 0.f, 0.f};
             float2 v_xy_local = {0.f, 0.f};
@@ -455,7 +457,9 @@ __global__ void rasterize_backward_kernel_unified(
                 float v_alpha = dot(c, v_out) - v_T_pix_T / (1.f - alpha);
 
                 // ∂L/∂c = v_I * α
-                v_rgb_local = v_out * alpha;
+                if (v_rgb) {
+                    v_rgb_local = v_out * alpha;
+                }
 
                 // g_x, g_y = gradient of sigma w.r.t. d
                 const float dx = d.x, dy = d.y;
@@ -464,7 +468,9 @@ __global__ void rasterize_backward_kernel_unified(
                 const float g_x = c_a * dx + c_b * dy;
                 const float g_y = c_b * dx + c_c * dy;
 
-                v_opacity_local = vis * v_alpha;
+                if (v_opacity) {
+                    v_opacity_local = vis * v_alpha;
+                }
 
                 // ∂α/∂σ = -α, ∂σ/∂conic uses d directly
                 const float v_sigma = -alpha * v_alpha;
@@ -473,7 +479,9 @@ __global__ void rasterize_backward_kernel_unified(
                                  0.5f * v_sigma * dy2};
 
                 // ∂α/∂μ = -α * g (since d = μ - p, ∂d/∂μ = +1, ∂σ/∂μ = g, ∂α/∂μ = -α*g)
-                v_xy_local = {-alpha * v_alpha * g_x, -alpha * v_alpha * g_y};
+                if (v_xy || v_xy_abs) {
+                    v_xy_local = {-alpha * v_alpha * g_x, -alpha * v_alpha * g_y};
+                }
 
                 if constexpr (WITH_UPSCALE_GRADS) {
                     // α_x = α * g_x, α_y = α * g_y (since ∂d/∂p = -1)
@@ -482,7 +490,9 @@ __global__ void rasterize_backward_kernel_unified(
                     // α_xy = α * (g_x * g_y - b)
                     const float alpha_xy = alpha * (g_x * g_y - c_b);
 
-                    v_rgb_local += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
+                    if (v_rgb) {
+                        v_rgb_local += v_dx * alpha_x + v_dy * alpha_y + v_dxy * alpha_xy;
+                    }
 
                     float v_alpha_x = dot(v_dx, c);
                     float v_alpha_y = dot(v_dy, c);
@@ -509,8 +519,10 @@ __global__ void rasterize_backward_kernel_unified(
                     // For ∂α_x/∂μ_x = ∂(α*g_x)/∂μ_x = (∂α/∂μ_x)*g_x + α*(∂g_x/∂μ_x) = (-α*g_x)*g_x + α*a = α*(a - g_x²)
                     // The minus from ∂α/∂μ is absorbed into the final formulas.
                     const float gx2 = g_x * g_x, gy2 = g_y * g_y, gxgy = g_x * g_y;
-                    v_xy_local.x += alpha * (v_alpha_x * (c_a - gx2) + v_alpha_y * (c_b - gxgy) + v_alpha_xy * (-gx2 * g_y + 2.f * c_b * g_x + c_a * g_y));
-                    v_xy_local.y += alpha * (v_alpha_x * (c_b - gxgy) + v_alpha_y * (c_c - gy2) + v_alpha_xy * (-g_x * gy2 + 2.f * c_b * g_y + c_c * g_x));
+                    if (v_xy || v_xy_abs) {
+                        v_xy_local.x += alpha * (v_alpha_x * (c_a - gx2) + v_alpha_y * (c_b - gxgy) + v_alpha_xy * (-gx2 * g_y + 2.f * c_b * g_x + c_a * g_y));
+                        v_xy_local.y += alpha * (v_alpha_x * (c_b - gxgy) + v_alpha_y * (c_c - gy2) + v_alpha_xy * (-g_x * gy2 + 2.f * c_b * g_y + c_c * g_x));
+                    }
 
                     // Conic gradients from α derivatives
                     const float P = gxgy - c_b;
@@ -518,13 +530,23 @@ __global__ void rasterize_backward_kernel_unified(
                     v_conic_local.y += alpha * (v_alpha_x * (dy - dxdy * g_x) + v_alpha_y * (dx - dxdy * g_y) + v_alpha_xy * (-dxdy * P + dy * g_y + dx * g_x - 1.f));
                     v_conic_local.z += alpha * (v_alpha_x * (-0.5f * dy2 * g_x) + v_alpha_y * (dy - 0.5f * dy2 * g_y) + v_alpha_xy * (-0.5f * dy2 * P + dy * g_x));
                 }
-                v_xy_abs_local = {fabsf(v_xy_local.x), fabsf(v_xy_local.y)};
+                if (v_xy_abs) {
+                    v_xy_abs_local = {fabsf(v_xy_local.x), fabsf(v_xy_local.y)};
+                }
             }
-            warpSum3(v_rgb_local, warp);
+            if (v_rgb) {
+                warpSum3(v_rgb_local, warp);
+            }
             warpSum3(v_conic_local, warp);
-            warpSum2(v_xy_local, warp);
-            warpSum2(v_xy_abs_local, warp);
-            warpSum(v_opacity_local, warp);
+            if (v_xy) {
+                warpSum2(v_xy_local, warp);
+            }
+            if (v_xy_abs) {
+                warpSum2(v_xy_abs_local, warp);
+            }
+            if (v_opacity) {
+                warpSum(v_opacity_local, warp);
+            }
             if (warp.thread_rank() == 0) {
                 int32_t g = id_batch[t];
                 if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
@@ -537,19 +559,23 @@ __global__ void rasterize_backward_kernel_unified(
                         v_opacity_local *= o * (1.f - o);
                     }
                 }
-                float* v_rgb_ptr = (float*)(v_rgb);
-                atomicAdd(v_rgb_ptr + 3*g + 0, v_rgb_local.x);
-                atomicAdd(v_rgb_ptr + 3*g + 1, v_rgb_local.y);
-                atomicAdd(v_rgb_ptr + 3*g + 2, v_rgb_local.z);
+                if (v_rgb) {
+                    float* v_rgb_ptr = (float*)(v_rgb);
+                    atomicAdd(v_rgb_ptr + 3*g + 0, v_rgb_local.x);
+                    atomicAdd(v_rgb_ptr + 3*g + 1, v_rgb_local.y);
+                    atomicAdd(v_rgb_ptr + 3*g + 2, v_rgb_local.z);
+                }
 
                 float* v_conic_ptr = (float*)(v_conic);
                 atomicAdd(v_conic_ptr + 3*g + 0, v_conic_local.x);
                 atomicAdd(v_conic_ptr + 3*g + 1, v_conic_local.y);
                 atomicAdd(v_conic_ptr + 3*g + 2, v_conic_local.z);
 
-                float* v_xy_ptr = (float*)(v_xy);
-                atomicAdd(v_xy_ptr + 2*g + 0, v_xy_local.x);
-                atomicAdd(v_xy_ptr + 2*g + 1, v_xy_local.y);
+                if (v_xy) {
+                    float* v_xy_ptr = (float*)(v_xy);
+                    atomicAdd(v_xy_ptr + 2*g + 0, v_xy_local.x);
+                    atomicAdd(v_xy_ptr + 2*g + 1, v_xy_local.y);
+                }
 
                 if (v_xy_abs) {
                     float* v_xy_abs_ptr = (float*)(v_xy_abs);

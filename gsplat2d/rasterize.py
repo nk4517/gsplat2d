@@ -18,6 +18,10 @@ EXTRAS_RASTERIZE_XY_ABS = 1 << 2
 EXTRAS_SOFTPLUS_CHOLESKY_DIAG = 1 << 3
 EXTRAS_FOR_DOWNSCALE = 1 << 4
 EXTRAS_SIGMOID_COLORS_OPACITIES = 1 << 5
+# backward-only, set by _RasterizeGaussians.backward from ctx.needs_input_grad
+EXTRAS_SKIP_V_XY = 1 << 6
+EXTRAS_SKIP_V_COLORS = 1 << 7
+EXTRAS_SKIP_V_OPACITY = 1 << 8
 
 
 def rasterize_gaussians_downscale_blend(
@@ -340,6 +344,16 @@ class _RasterizeGaussians(Function):
         else:
             rasterize_fn = _C.rasterize_backward
 
+            # skip gradients of forward inputs that do not require grad (0 - xys, 4 - colors, 5 - opacities):
+            # the kernel returns None for them
+            extras = ctx.extras
+            if not ctx.needs_input_grad[0]:
+                extras |= EXTRAS_SKIP_V_XY
+            if not ctx.needs_input_grad[4]:
+                extras |= EXTRAS_SKIP_V_COLORS
+            if not ctx.needs_input_grad[5]:
+                extras |= EXTRAS_SKIP_V_OPACITY
+
             v_xy, v_xy_abs, v_conic, v_colors, v_opacity = rasterize_fn(
                 img_height,
                 img_width,
@@ -366,7 +380,7 @@ class _RasterizeGaussians(Function):
                 v_out_T_dx,
                 v_out_T_dy,
                 v_out_T_dxy,
-                ctx.extras,
+                extras,
             )
 
         xys.absgrad = v_xy_abs

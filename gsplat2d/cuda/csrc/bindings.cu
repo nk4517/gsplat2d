@@ -657,14 +657,18 @@ std::
     const dim3 img_size = {img_width, img_height, 1};
     const int channels = colors.size(1);
 
-    torch::Tensor v_xy = torch::zeros({num_points, 2}, xys.options());
+    // EXTRAS_SKIP_V_*: gradient not requested by autograd -> tensor stays undefined (None in python), kernel gets nullptr
+    torch::Tensor v_xy = (extras & EXTRAS_SKIP_V_XY)
+        ? torch::Tensor()
+        : torch::zeros({num_points, 2}, xys.options());
     torch::Tensor v_xy_abs = (extras & EXTRAS_RASTERIZE_XY_ABS)
         ? torch::zeros({num_points, 2}, xys.options())
         : torch::Tensor();
     torch::Tensor v_conic = torch::zeros({num_points, 3}, xys.options());
-    torch::Tensor v_colors =
-        torch::zeros({num_points, channels}, xys.options());
-    torch::Tensor v_opacity = opacities.has_value() 
+    torch::Tensor v_colors = (extras & EXTRAS_SKIP_V_COLORS)
+        ? torch::Tensor()
+        : torch::zeros({num_points, channels}, xys.options());
+    torch::Tensor v_opacity = (opacities.has_value() && !(extras & EXTRAS_SKIP_V_OPACITY))
         ? torch::zeros({num_points}, xys.options())
         : torch::Tensor();
 
@@ -695,11 +699,11 @@ std::
         v_out_T_dx.has_value() ? v_out_T_dx.value().contiguous().data_ptr<float>() : nullptr, \
         v_out_T_dy.has_value() ? v_out_T_dy.value().contiguous().data_ptr<float>() : nullptr, \
         v_out_T_dxy.has_value() ? v_out_T_dxy.value().contiguous().data_ptr<float>() : nullptr, \
-        (float2 *)v_xy.contiguous().data_ptr<float>(), \
+        v_xy.defined() ? (float2 *)v_xy.contiguous().data_ptr<float>() : nullptr, \
         v_xy_abs.defined() ? (float2 *)v_xy_abs.contiguous().data_ptr<float>() : nullptr, \
         (float3 *)v_conic.contiguous().data_ptr<float>(), \
-        (float3 *)v_colors.contiguous().data_ptr<float>(), \
-        opacities.has_value() ? v_opacity.contiguous().data_ptr<float>() : nullptr \
+        v_colors.defined() ? (float3 *)v_colors.contiguous().data_ptr<float>() : nullptr, \
+        v_opacity.defined() ? v_opacity.contiguous().data_ptr<float>() : nullptr \
     )
 
     dim3 grid_dim(num_images, tile_height, tile_width);

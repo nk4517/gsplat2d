@@ -23,5 +23,8 @@ enum RasterizeExtras : unsigned {
     EXTRAS_RASTERIZE_XY_ABS = 1 << 2,      // compute v_xy_abs for regularization
     EXTRAS_SOFTPLUS_CHOLESKY_DIAG = 1 << 3,  // cholesky input is pre-softplus: kernels apply softplus to L11, L22
     EXTRAS_FOR_DOWNSCALE = 1 << 4,  // use larger snugbox extent for downscale blend
-    EXTRAS_SIGMOID_COLORS_OPACITIES = 1 << 5  // colors and opacities inputs are logits: kernels apply sigmoid
+    EXTRAS_SIGMOID_COLORS_OPACITIES = 1 << 5,  // colors and opacities inputs are logits: kernels apply sigmoid
+    EXTRAS_SKIP_V_XY = 1 << 6,     // rasterize backward: do not compute v_xy
+    EXTRAS_SKIP_V_COLORS = 1 << 7, // rasterize backward: do not compute v_colors
+    EXTRAS_SKIP_V_OPACITY = 1 << 8, // rasterize backward: do not compute v_opacity
 };
