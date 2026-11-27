@@ -58,7 +58,7 @@ __global__ void project_gaussians_backward_kernel_cholesky(
     float3 chol = cholesky[idx];
     float raw_x = chol.x;
     float raw_z = chol.z;
-    const bool raw_cholesky = extras & EXTRAS_RAW_CHOLESKY;
+    const bool raw_cholesky = extras & EXTRAS_SOFTPLUS_CHOLESKY_DIAG;
     float l11 = raw_cholesky ? log1pf(expf(raw_x)) : raw_x;
     float l21 = chol.y;
     float l22 = raw_cholesky ? log1pf(expf(raw_z)) : raw_z;
@@ -402,7 +402,7 @@ __global__ void rasterize_backward_kernel_unified(
             conic_batch[tr] = conics[g_id];
             float3 c = rgbs[g_id];
             float o = opacities ? opacities[g_id] : 1.0f;
-            if (extras & EXTRAS_RAW_RGBA) {
+            if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
                 c.x = 1.f / (1.f + __expf(-c.x));
                 c.y = 1.f / (1.f + __expf(-c.y));
                 c.z = 1.f / (1.f + __expf(-c.z));
@@ -527,7 +527,7 @@ __global__ void rasterize_backward_kernel_unified(
             warpSum(v_opacity_local, warp);
             if (warp.thread_rank() == 0) {
                 int32_t g = id_batch[t];
-                if (extras & EXTRAS_RAW_RGBA) {
+                if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
                     float3 c = rgbs_batch[t];
                     v_rgb_local.x *= c.x * (1.f - c.x);
                     v_rgb_local.y *= c.y * (1.f - c.y);

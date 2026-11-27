@@ -74,7 +74,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
 
     // cholesky -> cov2d conversion
     float3 chol = cholesky[idx];
-    const bool raw_cholesky = extras & EXTRAS_RAW_CHOLESKY;
+    const bool raw_cholesky = extras & EXTRAS_SOFTPLUS_CHOLESKY_DIAG;
     const bool for_downscale = extras & EXTRAS_FOR_DOWNSCALE;
     float l11 = raw_cholesky ? log1pf(__expf(chol.x)) : chol.x;
     float l21 = chol.y;
@@ -88,7 +88,7 @@ __global__ void project_gaussians_forward_kernel_cholesky(
     float3 conic;
     float2 extent;
     float opacity = opacities ? opacities[idx] : 1.0f;
-    if ((extras & EXTRAS_RAW_RGBA) && opacities) {
+    if ((extras & EXTRAS_SIGMOID_COLORS_OPACITIES) && opacities) {
         opacity = 1.f / (1.f + __expf(-opacity));
     }
     bool ok = compute_cov2d_bounds(cov2d_f, opacity, conic, extent, for_downscale);
@@ -365,7 +365,7 @@ __global__ void rasterize_forward_unified(
             conic_batch[tr] = conics[g_id];
             float o = opacities ? opacities[g_id] : 1.0f;
             float3 c = colors[g_id];
-            if (extras & EXTRAS_RAW_RGBA) {
+            if (extras & EXTRAS_SIGMOID_COLORS_OPACITIES) {
                 if (opacities) {
                     o = 1.f / (1.f + __expf(-o));
                 }

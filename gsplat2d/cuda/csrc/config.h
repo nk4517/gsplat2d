@@ -21,7 +21,7 @@ enum RasterizeExtras : unsigned {
     EXTRAS_RASTERIZE_T = 1 << 0,           // compute transmittance T
     EXTRAS_RASTERIZE_UPSCALE_GRADS = 1 << 1,  // compute derivatives for upscale
     EXTRAS_RASTERIZE_XY_ABS = 1 << 2,      // compute v_xy_abs for regularization
-    EXTRAS_RAW_CHOLESKY = 1 << 3,  // apply softplus to L11,L22 inside CUDA kernels
+    EXTRAS_SOFTPLUS_CHOLESKY_DIAG = 1 << 3,  // cholesky input is pre-softplus: kernels apply softplus to L11, L22
     EXTRAS_FOR_DOWNSCALE = 1 << 4,  // use larger snugbox extent for downscale blend
-    EXTRAS_RAW_RGBA = 1 << 5       // apply sigmoid to colors inside CUDA kernels
+    EXTRAS_SIGMOID_COLORS_OPACITIES = 1 << 5  // colors and opacities inputs are logits: kernels apply sigmoid
 };
