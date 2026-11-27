@@ -116,6 +116,7 @@ std::tuple<
     torch::Tensor, // output T_dy
     torch::Tensor, // output T_dxy
     torch::Tensor, // output S_xy_cross
+    torch::Tensor, // output weights {W, W_dx, W_dy, W_dxy} (EXTRAS_NORMALIZE_WEIGHTS)
     torch::Tensor  // output final_idx
 > rasterize_forward_tensor(
     const std::tuple<int, int, int> tile_bounds,
@@ -129,7 +130,9 @@ std::tuple<
     const torch::Tensor &conics,
     const torch::Tensor &colors,
     const c10::optional<torch::Tensor> &opacities,
-    unsigned extras = 0
+    unsigned extras = 0,
+    const float norm_eps = 0.f,
+    const std::tuple<float, float, float> norm_background = std::make_tuple(0.f, 0.f, 0.f)
 );
 
 std::tuple<
@@ -176,6 +179,11 @@ std::
         const c10::optional<torch::Tensor> &out_T_dy,
         const c10::optional<torch::Tensor> &out_T_dxy,
         const c10::optional<torch::Tensor> &out_S_xy_cross,
+        const c10::optional<torch::Tensor> &out_img,
+        const c10::optional<torch::Tensor> &out_img_dx,
+        const c10::optional<torch::Tensor> &out_img_dy,
+        const c10::optional<torch::Tensor> &out_img_dxy,
+        const c10::optional<torch::Tensor> &out_weights,
         const torch::Tensor &v_out_img,
         const c10::optional<torch::Tensor> &v_out_img_dx,
         const c10::optional<torch::Tensor> &v_out_img_dy,
@@ -184,5 +192,6 @@ std::
         const c10::optional<torch::Tensor> &v_out_T_dx,
         const c10::optional<torch::Tensor> &v_out_T_dy,
         const c10::optional<torch::Tensor> &v_out_T_dxy,
-        unsigned extras
+        unsigned extras,
+        const float norm_eps
     );

@@ -377,7 +377,7 @@ bin_and_group_gaussians_fused_tensor(
     return std::make_tuple(num_intersects, gaussian_ids_grouped, offsets);
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 rasterize_forward_tensor(
     const std::tuple<int, int, int> tile_bounds,
     const std::tuple<int, int, int> block,
@@ -390,7 +390,9 @@ rasterize_forward_tensor(
     const torch::Tensor &conics,
     const torch::Tensor &colors,
     const c10::optional<torch::Tensor> &opacities,
-    unsigned extras
+    unsigned extras,
+    const float norm_eps,
+    const std::tuple<float, float, float> norm_background
 ) {
     DEVICE_GUARD(xys);
     CHECK_INPUT(gaussian_ids_grouped);
@@ -427,6 +429,12 @@ rasterize_forward_tensor(
 
     bool compute_upscale_grads = extras & EXTRAS_RASTERIZE_UPSCALE_GRADS;
     bool compute_T = extras & EXTRAS_RASTERIZE_T;
+    bool normalize = extras & EXTRAS_NORMALIZE_WEIGHTS;
+    TORCH_CHECK(!(normalize && compute_T), "EXTRAS_NORMALIZE_WEIGHTS can not be combined with EXTRAS_RASTERIZE_T");
+    TORCH_CHECK(!normalize || norm_eps > 0.f, "EXTRAS_NORMALIZE_WEIGHTS requires norm_eps > 0");
+    const float3 norm_background_f3 = make_float3(
+        std::get<0>(norm_background), std::get<1>(norm_background), std::get<2>(norm_background)
+    );
 
     torch::Tensor out_img = torch::zeros(
         {num_images, img_height, img_width, 3}, xys.options().dtype(torch::kFloat32)
@@ -471,12 +479,20 @@ rasterize_forward_tensor(
         }
     }
 
+    // {W, W_dx, W_dy, W_dxy}, W = sum(alpha_i): consumed by the backward pass
+    torch::Tensor out_weights;
+    if (normalize) {
+        out_weights = torch::zeros(
+            {num_images, img_height, img_width, 4}, xys.options().dtype(torch::kFloat32)
+        );
+    }
+
     dim3 grid_dim3(num_images, tile_height, tile_width);
 
-#define LAUNCH_RASTERIZE_FWD(WITH_T_VAL, WITH_UPSCALE_VAL) \
-    rasterize_forward_unified<WITH_T_VAL, WITH_UPSCALE_VAL><<<grid_dim3, block_dim3>>>( \
+#define LAUNCH_RASTERIZE_FWD(WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL) \
+    rasterize_forward_unified<WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL><<<grid_dim3, block_dim3>>>( \
         num_images, num_tiles, block_width, num_intersects, \
-        tile_bounds_dim3, img_size_dim3, extras, \
+        tile_bounds_dim3, img_size_dim3, extras, norm_eps, norm_background_f3, \
         gaussian_ids_grouped.contiguous().data_ptr<int32_t>(), \
         tile_offsets.contiguous().data_ptr<int32_t>(), \
         (float2 *)xys.contiguous().data_ptr<float>(), \
@@ -492,21 +508,26 @@ rasterize_forward_tensor(
         out_T_dx.defined() ? out_T_dx.contiguous().data_ptr<float>() : nullptr, \
         out_T_dy.defined() ? out_T_dy.contiguous().data_ptr<float>() : nullptr, \
         out_T_dxy.defined() ? out_T_dxy.contiguous().data_ptr<float>() : nullptr, \
-        out_S_xy_cross.defined() ? out_S_xy_cross.contiguous().data_ptr<float>() : nullptr \
+        out_S_xy_cross.defined() ? out_S_xy_cross.contiguous().data_ptr<float>() : nullptr, \
+        out_weights.defined() ? (float4 *)out_weights.contiguous().data_ptr<float>() : nullptr \
     )
 
-    if (compute_T && compute_upscale_grads) {
-        LAUNCH_RASTERIZE_FWD(true, true);
+    if (normalize && compute_upscale_grads) {
+        LAUNCH_RASTERIZE_FWD(false, true, true);
+    } else if (normalize) {
+        LAUNCH_RASTERIZE_FWD(false, false, true);
+    } else if (compute_T && compute_upscale_grads) {
+        LAUNCH_RASTERIZE_FWD(true, true, false);
     } else if (compute_T) {
-        LAUNCH_RASTERIZE_FWD(true, false);
+        LAUNCH_RASTERIZE_FWD(true, false, false);
     } else if (compute_upscale_grads) {
-        LAUNCH_RASTERIZE_FWD(false, true);
+        LAUNCH_RASTERIZE_FWD(false, true, false);
     } else {
-        LAUNCH_RASTERIZE_FWD(false, false);
+        LAUNCH_RASTERIZE_FWD(false, false, false);
     }
 #undef LAUNCH_RASTERIZE_FWD
 
-    return std::make_tuple(out_img, out_img_dx, out_img_dy, out_img_dxy, out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross, final_idx);
+    return std::make_tuple(out_img, out_img_dx, out_img_dy, out_img_dxy, out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross, out_weights, final_idx);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -619,6 +640,11 @@ std::
         const c10::optional<torch::Tensor> &out_T_dy,
         const c10::optional<torch::Tensor> &out_T_dxy,
         const c10::optional<torch::Tensor> &out_S_xy_cross,
+        const c10::optional<torch::Tensor> &out_img,
+        const c10::optional<torch::Tensor> &out_img_dx,
+        const c10::optional<torch::Tensor> &out_img_dy,
+        const c10::optional<torch::Tensor> &out_img_dxy,
+        const c10::optional<torch::Tensor> &out_weights,
         const torch::Tensor &v_out_img,
         const c10::optional<torch::Tensor> &v_out_img_dx,
         const c10::optional<torch::Tensor> &v_out_img_dy,
@@ -627,7 +653,8 @@ std::
         const c10::optional<torch::Tensor> &v_out_T_dx,
         const c10::optional<torch::Tensor> &v_out_T_dy,
         const c10::optional<torch::Tensor> &v_out_T_dxy,
-        unsigned extras
+        unsigned extras,
+        const float norm_eps
     ) {
     DEVICE_GUARD(xys);
     CHECK_INPUT(xys);
@@ -674,11 +701,17 @@ std::
 
     bool compute_T = extras & EXTRAS_RASTERIZE_T;
     bool compute_upscale = v_out_img_dx.has_value();
+    bool normalize = extras & EXTRAS_NORMALIZE_WEIGHTS;
+    TORCH_CHECK(!(normalize && compute_T), "EXTRAS_NORMALIZE_WEIGHTS can not be combined with EXTRAS_RASTERIZE_T");
+    TORCH_CHECK(!normalize || (out_img.has_value() && out_weights.has_value()),
+                "EXTRAS_NORMALIZE_WEIGHTS backward requires forward out_img and out_weights");
+    TORCH_CHECK(!(normalize && compute_upscale) || (out_img_dx.has_value() && out_img_dy.has_value() && out_img_dxy.has_value()),
+                "EXTRAS_NORMALIZE_WEIGHTS backward with upscale grads requires forward out_img_dx / dy / dxy");
 
-#define LAUNCH_RASTERIZE_BWD(WITH_T_VAL, WITH_UPSCALE_VAL) \
-    rasterize_backward_kernel_unified<WITH_T_VAL, WITH_UPSCALE_VAL><<<grid_dim, block_dim>>>( \
+#define LAUNCH_RASTERIZE_BWD(WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL) \
+    rasterize_backward_kernel_unified<WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL><<<grid_dim, block_dim>>>( \
         num_images, num_tiles, block_width, num_intersects, \
-        tile_bounds, img_size, extras, \
+        tile_bounds, img_size, extras, norm_eps, \
         gaussians_ids_grouped.contiguous().data_ptr<int>(), \
         tile_offsets.contiguous().data_ptr<int32_t>(), \
         (float2 *)xys.contiguous().data_ptr<float>(), \
@@ -691,6 +724,11 @@ std::
         out_T_dy.has_value() ? out_T_dy.value().contiguous().data_ptr<float>() : nullptr, \
         out_T_dxy.has_value() ? out_T_dxy.value().contiguous().data_ptr<float>() : nullptr, \
         out_S_xy_cross.has_value() ? out_S_xy_cross.value().contiguous().data_ptr<float>() : nullptr, \
+        out_img.has_value() ? (float3 *)out_img.value().contiguous().data_ptr<float>() : nullptr, \
+        out_img_dx.has_value() ? (float3 *)out_img_dx.value().contiguous().data_ptr<float>() : nullptr, \
+        out_img_dy.has_value() ? (float3 *)out_img_dy.value().contiguous().data_ptr<float>() : nullptr, \
+        out_img_dxy.has_value() ? (float3 *)out_img_dxy.value().contiguous().data_ptr<float>() : nullptr, \
+        out_weights.has_value() ? (float4 *)out_weights.value().contiguous().data_ptr<float>() : nullptr, \
         (float3 *)v_out_img.contiguous().data_ptr<float>(), \
         v_out_img_dx.has_value() ? (float3 *)v_out_img_dx.value().contiguous().data_ptr<float>() : nullptr, \
         v_out_img_dy.has_value() ? (float3 *)v_out_img_dy.value().contiguous().data_ptr<float>() : nullptr, \
@@ -707,14 +745,18 @@ std::
     )
 
     dim3 grid_dim(num_images, tile_height, tile_width);
-    if (compute_T && compute_upscale) {
-        LAUNCH_RASTERIZE_BWD(true, true);
+    if (normalize && compute_upscale) {
+        LAUNCH_RASTERIZE_BWD(false, true, true);
+    } else if (normalize) {
+        LAUNCH_RASTERIZE_BWD(false, false, true);
+    } else if (compute_T && compute_upscale) {
+        LAUNCH_RASTERIZE_BWD(true, true, false);
     } else if (compute_T) {
-        LAUNCH_RASTERIZE_BWD(true, false);
+        LAUNCH_RASTERIZE_BWD(true, false, false);
     } else if (compute_upscale) {
-        LAUNCH_RASTERIZE_BWD(false, true);
+        LAUNCH_RASTERIZE_BWD(false, true, false);
     } else {
-        LAUNCH_RASTERIZE_BWD(false, false);
+        LAUNCH_RASTERIZE_BWD(false, false, false);
     }
 #undef LAUNCH_RASTERIZE_BWD
 

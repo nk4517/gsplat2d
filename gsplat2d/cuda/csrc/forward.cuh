@@ -76,7 +76,7 @@ __global__ void fused_map_and_scatter_kernel(
 );
 
 // compute output color image from binned and sorted gaussians
-template<bool WITH_T, bool WITH_UPSCALE_GRADS>
+template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
 __global__ void rasterize_forward_unified(
     const uint32_t num_images,
     const uint32_t num_tiles_per_image,
@@ -85,6 +85,8 @@ __global__ void rasterize_forward_unified(
     const dim3 tile_bounds,
     const dim3 img_size,
     const unsigned extras,
+    const float norm_eps,
+    const float3 norm_background,
     const int32_t* __restrict__ gaussian_ids_grouped,
     const int32_t* __restrict__ tile_offsets,
     const float2* __restrict__ xys,
@@ -100,7 +102,8 @@ __global__ void rasterize_forward_unified(
     float* __restrict__ out_T_dx,
     float* __restrict__ out_T_dy,
     float* __restrict__ out_T_dxy,
-    float* __restrict__ out_S_xy_cross
+    float* __restrict__ out_S_xy_cross,
+    float4* __restrict__ out_weights  // WITH_NORM: {W, W_dx, W_dy, W_dxy}, W = sum(alpha_i)
 );
 
 __global__ void rasterize_forward_downscale_blend(

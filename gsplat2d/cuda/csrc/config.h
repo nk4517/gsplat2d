@@ -27,4 +27,7 @@ enum RasterizeExtras : unsigned {
     EXTRAS_SKIP_V_XY = 1 << 6,     // rasterize backward: do not compute v_xy
     EXTRAS_SKIP_V_COLORS = 1 << 7, // rasterize backward: do not compute v_colors
     EXTRAS_SKIP_V_OPACITY = 1 << 8, // rasterize backward: do not compute v_opacity
+    // out_img = (sum(alpha_i * c_i) + norm_eps * norm_background) / (sum(alpha_i) + norm_eps),
+    // dx/dy/dxy - derivatives of this quotient; not combinable with EXTRAS_RASTERIZE_T
+    EXTRAS_NORMALIZE_WEIGHTS = 1 << 9
 };

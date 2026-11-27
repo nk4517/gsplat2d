@@ -22,6 +22,9 @@ EXTRAS_SIGMOID_COLORS_OPACITIES = 1 << 5
 EXTRAS_SKIP_V_XY = 1 << 6
 EXTRAS_SKIP_V_COLORS = 1 << 7
 EXTRAS_SKIP_V_OPACITY = 1 << 8
+# out_img = (sum(alpha_i * c_i) + norm_eps * norm_background) / (sum(alpha_i) + norm_eps),
+# dx/dy/dxy - derivatives of this quotient; not combinable with EXTRAS_RASTERIZE_T
+EXTRAS_NORMALIZE_WEIGHTS = 1 << 9
 
 
 def rasterize_gaussians_downscale_blend(
@@ -122,6 +125,8 @@ def rasterize_gaussians(
     num_images: int = 1,
     image_ids: Optional[Int[Tensor, "*batch"]] = None,
     extras: int = 0,
+    norm_eps: float = 0.0,
+    norm_background: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> Tuple[Tensor, Tensor]:
     """Returns (out_img, out_T)"""
 
@@ -150,6 +155,8 @@ def rasterize_gaussians(
         num_images,
         image_ids,
         extras_no_upscale,
+        norm_eps,
+        norm_background,
     )
     return out_img, out_T
 
@@ -167,6 +174,8 @@ def rasterize_gaussians_full(
     num_images: int = 1,
     image_ids: Optional[Int[Tensor, "*batch"]] = None,
     extras: int = 0,
+    norm_eps: float = 0.0,
+    norm_background: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Returns (out_img, out_T, out_img_dx, out_img_dy, out_img_dxy, out_T_dx, out_T_dy, out_T_dxy)"""
     
@@ -193,6 +202,8 @@ def rasterize_gaussians_full(
         num_images,
         image_ids,
         extras,
+        norm_eps,
+        norm_background,
     )
 
 
@@ -214,6 +225,8 @@ class _RasterizeGaussians(Function):
         num_images: int,
         image_ids: Optional[Int[Tensor, "*batch"]],
         extras: int,
+        norm_eps: float,
+        norm_background: Tuple[float, float, float],
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         num_points = xys.size(0)
         tile_bounds = (
@@ -240,9 +253,13 @@ class _RasterizeGaussians(Function):
         have_OPA = opacities is not None and opacities.numel() > 0
         have_T = bool(extras & EXTRAS_RASTERIZE_T)
         have_upscale = bool(extras & EXTRAS_RASTERIZE_UPSCALE_GRADS)
+        have_norm = bool(extras & EXTRAS_NORMALIZE_WEIGHTS)
 
         if num_intersects < 1:
             out_img = torch.zeros(num_images, img_height, img_width, 3, device=xys.device)
+            if have_norm:
+                # no splats anywhere: (0 + eps * bg) / (0 + eps)
+                out_img += torch.tensor(norm_background, device=xys.device)
             out_T = torch.ones(num_images, img_height, img_width, device=xys.device) if have_T else None
             if have_upscale:
                 out_img_dx = torch.zeros(num_images, img_height, img_width, 3, device=xys.device)
@@ -256,12 +273,13 @@ class _RasterizeGaussians(Function):
                 out_img_dx = out_img_dy = out_img_dxy = None
                 out_T_dx = out_T_dy = out_T_dxy = out_S_xy_cross = None
             final_idx = torch.zeros(num_images, img_height, img_width, device=xys.device)
+            out_weights = None
         else:
             rasterize_fn = _C.rasterize_forward
 
             (out_img, out_img_dx, out_img_dy, out_img_dxy,
              out_T, out_T_dx, out_T_dy, out_T_dxy, out_S_xy_cross,
-             final_idx) = rasterize_fn(
+             out_weights, final_idx) = rasterize_fn(
                 tile_bounds,
                 block,
                 img_size,
@@ -274,6 +292,8 @@ class _RasterizeGaussians(Function):
                 colors,
                 opacities,
                 extras,
+                norm_eps,
+                norm_background,
             )
 
         ctx.img_width = img_width
@@ -282,6 +302,7 @@ class _RasterizeGaussians(Function):
         ctx.block_width = block_width
         ctx.extras = extras
         ctx.num_images = num_images
+        ctx.norm_eps = norm_eps
 
         ctx.save_for_backward(
             gaussian_ids_grouped,
@@ -296,6 +317,12 @@ class _RasterizeGaussians(Function):
             out_T_dy if (have_T and have_upscale) else None,
             out_T_dxy if (have_T and have_upscale) else None,
             out_S_xy_cross if (have_T and have_upscale) else None,
+            # normalized outputs and {W, W_dx, W_dy, W_dxy}: the backward kernel chains through the quotient
+            out_img if have_norm else None,
+            out_img_dx if (have_norm and have_upscale) else None,
+            out_img_dy if (have_norm and have_upscale) else None,
+            out_img_dxy if (have_norm and have_upscale) else None,
+            out_weights if have_norm else None,
         )
 
         if num_images == 1:
@@ -332,6 +359,11 @@ class _RasterizeGaussians(Function):
             out_T_dy,
             out_T_dxy,
             out_S_xy_cross,
+            out_img,
+            out_img_dx,
+            out_img_dy,
+            out_img_dxy,
+            out_weights,
         ) = ctx.saved_tensors
 
         if num_intersects < 1:
@@ -372,6 +404,11 @@ class _RasterizeGaussians(Function):
                 out_T_dy,
                 out_T_dxy,
                 out_S_xy_cross,
+                out_img,
+                out_img_dx,
+                out_img_dy,
+                out_img_dxy,
+                out_weights,
                 v_out_img,
                 v_out_img_dx,
                 v_out_img_dy,
@@ -381,6 +418,7 @@ class _RasterizeGaussians(Function):
                 v_out_T_dy,
                 v_out_T_dxy,
                 extras,
+                ctx.norm_eps,
             )
 
         xys.absgrad = v_xy_abs
@@ -398,4 +436,6 @@ class _RasterizeGaussians(Function):
             None,  # num_images
             None,  # image_ids
             None,  # extras
+            None,  # norm_eps
+            None,  # norm_background
         )

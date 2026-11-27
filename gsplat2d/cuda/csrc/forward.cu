@@ -261,7 +261,7 @@ __global__ void compute_tile_bins_kernel(
     tile_bins[idx] = {start, start + count};
 }
 
-template<bool WITH_T, bool WITH_UPSCALE_GRADS>
+template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
 __global__ void rasterize_forward_unified(
     const uint32_t num_images,
     const uint32_t num_tiles_per_image,
@@ -270,6 +270,8 @@ __global__ void rasterize_forward_unified(
     const dim3 tile_bounds,
     const dim3 img_size,
     const unsigned extras,
+    const float norm_eps,
+    const float3 norm_background,
     const int32_t* __restrict__ gaussian_ids_grouped,
     const int32_t* __restrict__ tile_offsets,
     const float2* __restrict__ xys,
@@ -285,7 +287,8 @@ __global__ void rasterize_forward_unified(
     float* __restrict__ out_T_dx,
     float* __restrict__ out_T_dy,
     float* __restrict__ out_T_dxy,
-    float* __restrict__ out_S_xy_cross
+    float* __restrict__ out_S_xy_cross,
+    float4* __restrict__ out_weights
 ) {
     auto block = cg::this_thread_block();
     uint32_t image_id = block.group_index().x;
@@ -313,6 +316,9 @@ __global__ void rasterize_forward_unified(
             out_T_dxy += image_id * pixels_per_image;
             out_S_xy_cross += image_id * pixels_per_image;
         }
+    }
+    if constexpr (WITH_NORM) {
+        out_weights += image_id * pixels_per_image;
     }
 
     float px = (float)j + 0.5;
@@ -348,6 +354,8 @@ __global__ void rasterize_forward_unified(
     float3 pix_dxy = {0.f, 0.f, 0.f};
     float pix_S_x = 0.f, pix_S_y = 0.f, pix_S_xy = 0.f;
     float pix_S_xy_cross = 0.f;
+    // WITH_NORM: W = sum(alpha_i) and its pixel derivatives
+    float pix_W = 0.f, pix_W_dx = 0.f, pix_W_dy = 0.f, pix_W_dxy = 0.f;
 
     // each thread loads one gaussian at a time before rasterizing its designated pixel
     for (int b = 0; b < num_batches; ++b) {
@@ -403,6 +411,9 @@ __global__ void rasterize_forward_unified(
             const float3 c = colors_batch[t];
             pix_out += c * alpha;
             pix_T *= (1.f - alpha);
+            if constexpr (WITH_NORM) {
+                pix_W += alpha;
+            }
 
             if constexpr (WITH_UPSCALE_GRADS) {
                 // g_x, g_y = gradient of sigma w.r.t. d (not pixel!)
@@ -430,6 +441,11 @@ __global__ void rasterize_forward_unified(
                 pix_dy += c * d_alpha_dy;
                 // ∂²I/∂x∂y = Σ c_i * ∂²α_i/∂x∂y
                 pix_dxy += c * d2_alpha_dxdy;
+                if constexpr (WITH_NORM) {
+                    pix_W_dx += d_alpha_dx;
+                    pix_W_dy += d_alpha_dy;
+                    pix_W_dxy += d2_alpha_dxdy;
+                }
 
                 // ============================================================
                 // T derivatives for alpha-mask upscaling
@@ -469,6 +485,18 @@ __global__ void rasterize_forward_unified(
 
     if (inside) {
         final_index[pix_id] = cur_idx;
+        if constexpr (WITH_NORM) {
+            // N = (I + eps * bg) / D, D = W + eps; quotient rule for the pixel derivatives
+            // (eps and bg are constants: they enter the derivatives only through N and D)
+            const float inv_D = 1.f / (pix_W + norm_eps);
+            pix_out = (pix_out + norm_background * norm_eps) * inv_D;
+            if constexpr (WITH_UPSCALE_GRADS) {
+                pix_dx = (pix_dx - pix_out * pix_W_dx) * inv_D;
+                pix_dy = (pix_dy - pix_out * pix_W_dy) * inv_D;
+                pix_dxy = (pix_dxy - pix_dx * pix_W_dy - pix_dy * pix_W_dx - pix_out * pix_W_dxy) * inv_D;
+            }
+            out_weights[pix_id] = make_float4(pix_W, pix_W_dx, pix_W_dy, pix_W_dxy);
+        }
         out_img[pix_id] = pix_out;
         if constexpr (WITH_T) {
             out_T[pix_id] = pix_T;
@@ -490,20 +518,22 @@ __global__ void rasterize_forward_unified(
     }
 }
 
-#define INSTANTIATE_RASTERIZE_FWD(WITH_T, WITH_UPSCALE) \
-template __global__ void rasterize_forward_unified<WITH_T, WITH_UPSCALE>( \
+#define INSTANTIATE_RASTERIZE_FWD(WITH_T, WITH_UPSCALE, WITH_NORM) \
+template __global__ void rasterize_forward_unified<WITH_T, WITH_UPSCALE, WITH_NORM>( \
     const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, \
-    const unsigned, \
+    const unsigned, const float, const float3, \
     const int32_t* __restrict__, const int32_t* __restrict__, \
     const float2* __restrict__, const float3* __restrict__, const float3* __restrict__, const float* __restrict__, \
     int* __restrict__, \
     float3* __restrict__, float3* __restrict__, float3* __restrict__, float3* __restrict__, \
     float* __restrict__, float* __restrict__, float* __restrict__, float* __restrict__, \
-    float* __restrict__);
-INSTANTIATE_RASTERIZE_FWD(false, false)
-INSTANTIATE_RASTERIZE_FWD(true, false)
-INSTANTIATE_RASTERIZE_FWD(false, true)
-INSTANTIATE_RASTERIZE_FWD(true, true)
+    float* __restrict__, float4* __restrict__);
+INSTANTIATE_RASTERIZE_FWD(false, false, false)
+INSTANTIATE_RASTERIZE_FWD(true, false, false)
+INSTANTIATE_RASTERIZE_FWD(false, true, false)
+INSTANTIATE_RASTERIZE_FWD(true, true, false)
+INSTANTIATE_RASTERIZE_FWD(false, false, true)
+INSTANTIATE_RASTERIZE_FWD(false, true, true)
 #undef INSTANTIATE_RASTERIZE_FWD
 
 __global__ void rasterize_forward_downscale_blend_alpha(
