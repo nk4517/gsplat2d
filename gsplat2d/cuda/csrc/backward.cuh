@@ -29,6 +29,10 @@ __global__ void project_gaussians_backward_kernel_cholesky(
     float2* __restrict__ v_mean2d
 );
 
+// true = per-splat rasterization backward (thread = splat of the tile, one set of atomics per
+// (splat, tile)), false = per-pixel (thread = pixel, warp reductions per (splat, warp))
+constexpr bool USE_PER_SPLAT_RASTERIZE_BACKWARD = true;
+
 template<bool WITH_T, bool WITH_UPSCALE_GRADS, bool WITH_NORM>
 __global__ void rasterize_backward_kernel_unified(
     const uint32_t num_images,

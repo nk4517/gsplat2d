@@ -708,8 +708,8 @@ std::
     TORCH_CHECK(!(normalize && compute_upscale) || (out_img_dx.has_value() && out_img_dy.has_value() && out_img_dxy.has_value()),
                 "EXTRAS_NORMALIZE_WEIGHTS backward with upscale grads requires forward out_img_dx / dy / dxy");
 
-#define LAUNCH_RASTERIZE_BWD(WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL) \
-    rasterize_backward_kernel_unified<WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL><<<grid_dim, block_dim>>>( \
+#define LAUNCH_RASTERIZE_BWD_KERNEL(KERNEL, WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL) \
+    KERNEL<WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL><<<grid_dim, block_dim>>>( \
         num_images, num_tiles, block_width, num_intersects, \
         tile_bounds, img_size, extras, norm_eps, \
         gaussians_ids_grouped.contiguous().data_ptr<int>(), \
@@ -744,6 +744,13 @@ std::
         v_opacity.defined() ? v_opacity.contiguous().data_ptr<float>() : nullptr \
     )
 
+#define LAUNCH_RASTERIZE_BWD(WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL) \
+    if (USE_PER_SPLAT_RASTERIZE_BACKWARD) { \
+        LAUNCH_RASTERIZE_BWD_KERNEL(rasterize_backward_per_splat_kernel, WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL); \
+    } else { \
+        LAUNCH_RASTERIZE_BWD_KERNEL(rasterize_backward_kernel_unified, WITH_T_VAL, WITH_UPSCALE_VAL, WITH_NORM_VAL); \
+    }
+
     dim3 grid_dim(num_images, tile_height, tile_width);
     if (normalize && compute_upscale) {
         LAUNCH_RASTERIZE_BWD(false, true, true);
@@ -759,6 +766,7 @@ std::
         LAUNCH_RASTERIZE_BWD(false, false, false);
     }
 #undef LAUNCH_RASTERIZE_BWD
+#undef LAUNCH_RASTERIZE_BWD_KERNEL
 
     return std::make_tuple(v_xy, v_xy_abs, v_conic, v_colors, v_opacity);
 }

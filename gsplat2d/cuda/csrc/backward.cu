@@ -1005,8 +1005,8 @@ __global__ void rasterize_backward_per_splat_kernel(
     }
 }
 
-#define INSTANTIATE_RASTERIZE_BWD(WITH_T, WITH_UPSCALE, WITH_NORM) \
-template __global__ void rasterize_backward_kernel_unified<WITH_T, WITH_UPSCALE, WITH_NORM>( \
+#define INSTANTIATE_RASTERIZE_BWD(KERNEL, WITH_T, WITH_UPSCALE, WITH_NORM) \
+template __global__ void KERNEL<WITH_T, WITH_UPSCALE, WITH_NORM>( \
     const uint32_t, const uint32_t, const uint32_t, const uint32_t, const dim3, const dim3, \
     const unsigned, const float, \
     const int32_t* __restrict__, const int32_t* __restrict__, \
@@ -1019,10 +1019,16 @@ template __global__ void rasterize_backward_kernel_unified<WITH_T, WITH_UPSCALE,
     const float3* __restrict__, const float3* __restrict__, const float3* __restrict__, const float3* __restrict__, \
     const float* __restrict__, const float* __restrict__, const float* __restrict__, const float* __restrict__, \
     float2* __restrict__, float2* __restrict__, float3* __restrict__, float3* __restrict__, float* __restrict__);
-INSTANTIATE_RASTERIZE_BWD(false, false, false)
-INSTANTIATE_RASTERIZE_BWD(true, false, false)
-INSTANTIATE_RASTERIZE_BWD(false, true, false)
-INSTANTIATE_RASTERIZE_BWD(true, true, false)
-INSTANTIATE_RASTERIZE_BWD(false, false, true)
-INSTANTIATE_RASTERIZE_BWD(false, true, true)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_kernel_unified, false, false, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_kernel_unified, true, false, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_kernel_unified, false, true, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_kernel_unified, true, true, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_kernel_unified, false, false, true)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_kernel_unified, false, true, true)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_per_splat_kernel, false, false, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_per_splat_kernel, true, false, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_per_splat_kernel, false, true, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_per_splat_kernel, true, true, false)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_per_splat_kernel, false, false, true)
+INSTANTIATE_RASTERIZE_BWD(rasterize_backward_per_splat_kernel, false, true, true)
 #undef INSTANTIATE_RASTERIZE_BWD
